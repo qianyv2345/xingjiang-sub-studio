@@ -233,7 +233,11 @@ class ModelManagerDialog(QDialog):
             f"确定清理阶段临时缓存（当前约 {sz:.1f} MB）？清理后不会影响已下载的 AI 模型与已导出结果。",
         )
         if ans == QMessageBox.StandardButton.Yes:
-            freed = clear_stage_cache(wdir)
+            try:
+                freed = clear_stage_cache(wdir)
+            except RuntimeError as exc:
+                self.lbl_status.setText(str(exc))
+                return
             self.lbl_status.setText(f"已释放临时缓存空间 {freed:.1f} MB。")
             self.refresh_table()
 

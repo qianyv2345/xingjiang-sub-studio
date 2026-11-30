@@ -19,8 +19,9 @@ from drama_studio.nlp.punctuation import (
 _MARKDOWN_HEADING_RE = re.compile(r"^\s*#{1,6}\s+")
 _SCENE_HEADER_RE = re.compile(
     r"^\s*(?:"
-    r"第[0-9一二三四五六七八九十百千万]+(?:集|场|幕|章)"
-    r"|(?:场景|时间|地点|人物|演员表|出场人物|角色表|备注|说明|镜头|画面|景别|转场|音效|配乐|动作|提示)[:：\s]"
+    r"第\s*[0-9零〇一二两三四五六七八九十百千万]+\s*[集话回场幕章]"
+    r"|(?:场\s*)?\d+\s*[-—·.]\s*\d+\b"
+    r"|(?:场景|时间|地点|人物|演员表|出场人物|角色表|备注|说明|镜头|画面|景别|转场|音效|配乐|动作|提示|牌子|封面|墓碑|旗子|册子|字幕|特效)[:：\s]"
     r"|(?:INT\.|EXT\.|INT\./EXT\.|I/E\.)\s*"
     r"|(?:SCENE|ACT|SHOT|CAMERA|SFX|BGM|ACTION|NOTE|DIRECTION)\b[:：\s\-]*"
     r"|(?:FADE\s+IN|FADE\s+OUT|CUT\s+TO|DISSOLVE\s+TO|SMASH\s+CUT|MATCH\s+CUT)[:：.\s]*$"
@@ -29,13 +30,13 @@ _SCENE_HEADER_RE = re.compile(
 )
 _EXPLICIT_DIRECTION_LINE_RE = re.compile(r"^\s*(?:△|▲|※|//|-->|★|•\s*(?:镜头|动作|场景|音效))")
 _BRACKET_NOTE_RE = re.compile(r"^\s*[（(\[【][^（）\[\]【】]{1,120}[）)\]】]\s*$")
-_INLINE_STAGE_BRACKET_RE = re.compile(r"[（(\[【](?:动作|镜头|特写|画外音|旁白|停顿|笑|哭|sfx|beat|v\.o\.|o\.s\.|cont'd|whispering|shouting|pause|laughs|sighs)[^）)\]】]{0,40}[）)\]】]", re.IGNORECASE)
+_INLINE_STAGE_BRACKET_RE = re.compile(r"[（(\[【](?:动作|镜头|特写|画外音|旁白|停顿|笑|哭|得意|冷笑|sfx|beat|v\.o\.|o\.s\.|cont'd|whispering|shouting|pause|laughs|sighs)[^）)\]】]{0,40}[）)\]】]", re.IGNORECASE)
 _META_BRACKET_SPEAKER = {"旁白提示", "场景", "动作", "镜头", "音效", "配乐", "备注", "说明", "sfx", "action", "camera", "note"}
 
 _SPEAKER_PREFIX_RE = re.compile(
     r"^\s*(?:"
-    r"【([^】]{1,16})】"
-    r"|([^\s：:，。？！、；,?!;]{1,16}(?:\s+[A-Za-z0-9.'\-]{1,12}){0,2}(?:\s*\([^)]{1,16}\))?)\s*[：:]"
+    r"【([^】]{1,28})】"
+    r"|([^\n：:，。？！、；,?!;]{1,28}(?:\s*\([^)]{1,24}\))?)\s*[：:]"
     r")\s*(.+)$"
 )
 _BLOCK_SPEAKER_EN_RE = re.compile(
@@ -124,24 +125,23 @@ def _looks_like_cast_header(line: str) -> list[str] | None:
 
 
 def read_script_text(path: str | Path) -> str:
-    """多编码容错读取台词稿文本。"""
-    p = Path(path)
-    raw = p.read_bytes()
-    for enc in ("utf-8-sig", "utf-8", "utf-16", "gb18030", "gbk"):
-        try:
-            return raw.decode(enc)
-        except UnicodeDecodeError:
-            continue
-    return raw.decode("utf-8", errors="ignore")
+    """多编码容错读取台词稿文本（含 .docx/.md/.txt）。"""
+    from drama_studio.nlp.document_reader import read_source
+    rows, _ = read_source(Path(path))
+    return "\n".join(row.text for row in rows)
 
 
 def _clean_dialogue_line(text: str) -> str:
+    from drama_studio.nlp.script_extractor import _strip_acting_cues
+
     cleaned = _INLINE_STAGE_BRACKET_RE.sub(" ", text)
-    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
-    return cleaned
+    cleaned = _strip_acting_cues(cleaned)
+    return re.sub(r"\s{2,}", " ", cleaned).strip()
 
 
 def _is_non_dialogue_line(line: str) -> bool:
+    from drama_studio.nlp.script_extractor import _is_non_spoken_text
+
     if not line or re.fullmatch(r"[-=*_~]{3,}", line):
         return True
     if _SCENE_HEADER_RE.match(line):
@@ -150,12 +150,29 @@ def _is_non_dialogue_line(line: str) -> bool:
         return True
     if _BRACKET_NOTE_RE.match(line):
         return True
-    return False
+    return _is_non_spoken_text(line)
 
 
-def parse_dialogue_script(path: str | Path) -> ScriptDocument:
+def parse_dialogue_script(path: str | Path, *, episode: int | None = None, language: str = "auto") -> ScriptDocument:
     """解析 `.md` / `.txt` 台词文稿（中/英文），提取出场人名与纯净对白轮次。"""
-    text = read_script_text(path)
+    from drama_studio.nlp.script_extractor import _parse_episode_header, extract_script_episodes
+
+    structured = Path(path).suffix.lower() in {".docx", ".pdf", ".doc", ".fountain"}
+    text = "" if structured else read_script_text(path)
+    if structured or any(_parse_episode_header(line) for line in text.splitlines()):
+        result = extract_script_episodes(path, language=language, episodes=[episode] if episode else None)
+        if len(result.episodes) != 1:
+            raise ValueError("请为全剧剧本指定一个存在的集号。")
+        item = next(iter(result.episodes.values()))
+        if item.episode in result.ambiguous_episodes:
+            raise ValueError(f"第 {item.episode} 集存在多个集标题，请复核后提供单集文稿。")
+        turns = []
+        for r in item.passages:
+            if r.status == "dialogue" and r.language == result.output_language:
+                spoken, punctuation = _extract_spoken_and_punct(r.text)
+                turns.append(ScriptTurn(len(turns), r.text, spoken, r.speaker, punctuation, r.language))
+        return ScriptDocument(str(path), list(dict.fromkeys(t.speaker for t in turns if t.speaker)),
+                              turns, result.output_language)
     characters: list[str] = []
     turns: list[ScriptTurn] = []
 

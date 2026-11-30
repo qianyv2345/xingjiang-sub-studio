@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
+from fractions import Fraction
+from drama_studio.gui.release_check import ReleaseChecker, RELEASES
+from drama_studio.qc import verify_delivery, workbench_issues
+from drama_studio.nlp.segmenter import verify_text_integrity
+import threading
 import time
 
-from PySide6.QtCore import QEvent, Qt, QTimer, QUrl
+from PySide6.QtCore import QEvent, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -57,6 +63,13 @@ from drama_studio import __app_name__, __brand_name__, __version__
 from drama_studio.align.engine import relayout_cues_with_template, run_quality_checks
 from drama_studio.align.model_manager import check_model_vram_risk
 from drama_studio.audio.vad import to_16k_mono
+from drama_studio.bridge.xiaolu_bridge import (
+    XingJiangBridgeServer,
+    discover_project_workspace_and_script,
+    read_xiaolu_context,
+    resolve_output_directory,
+    xiaolu_context_file_path,
+)
 from drama_studio.config import ConfigStore, default_work_cache_dir
 from drama_studio.exporters.exporter import export_episode_outputs
 from drama_studio.gui.theme import (
@@ -73,6 +86,7 @@ from drama_studio.gui.widgets.audio_panel import AudioPanel
 from drama_studio.gui.widgets.glass_card import FrostedHeaderBar
 from drama_studio.gui.widgets.import_panel import ImportBatchPanel
 from drama_studio.gui.widgets.model_manager_dialog import ModelManagerDialog
+from drama_studio.gui.widgets.script_extract_dialog import ScriptExtractDialog
 from drama_studio.gui.widgets.subtitle_editor import SubtitleEditorPanel
 from drama_studio.gui.widgets.template_panel import TemplateSettingsPanel
 from drama_studio.gui.widgets.themed_controls import ThemedComboBox, apply_win11_dwm_chrome
@@ -81,9 +95,15 @@ from drama_studio.gui.workers import AudioRelevelWorker, MediaProbeWorker, Proce
 from drama_studio.media.pairing import (
     assign_script_files_to_tasks,
     disambiguate_episode_labels,
+    extract_episode_number,
     pair_media_files,
 )
+from drama_studio.nlp.script_extractor import (
+    export_extracted_episodes,
+    extract_script_episodes,
+)
 from drama_studio.models import (
+    AnomalyType,
     AudioLevelingConfig,
     EpisodeTask,
     ManualGainPoint,
@@ -180,6 +200,19 @@ class EngineExportSettingsDialog(QDialog):
         self.combo_device.addItem("自动 (GPU 优先，显存不足自动降级)", "auto")
         self.combo_device.addItem("CUDA GPU 加速", "cuda")
         self.combo_device.addItem("CPU 安全模式", "cpu")
+        self.combo_profile = ThemedComboBox()
+        for text, key in (("低资源 · 单窗口推理", "low"), ("均衡", "balanced"), ("高精度 · 优先本地大模型", "precision")):
+            self.combo_profile.addItem(text, key)
+        self.combo_match = ThemedComboBox()
+        for text, value in (("宽松", .43), ("标准", .54), ("严格", .75)):
+            self.combo_match.addItem(text, value)
+        self.terms = QLineEdit()
+        self.terms.setPlaceholderText("角色、地名、固定短语，用逗号分隔")
+        ai_form.addRow("资源模式", self.combo_profile)
+        ai_form.addRow("文稿匹配", self.combo_match)
+        ai_form.addRow("项目词库", self.terms)
+        self.spellings = QPushButton("编辑无稿识别纠错词表…")
+        ai_form.addRow("无稿纠错", self.spellings)
         ai_form.addRow("强制对齐引擎:", self.combo_aligner)
         ai_form.addRow("推理计算设备:", self.combo_device)
         lay.addWidget(ai_box)
@@ -210,9 +243,13 @@ class EngineExportSettingsDialog(QDialog):
 class MainWindow(QMainWindow):
     """Complete Windows desktop studio for AI short-drama audio leveling and subtitle alignment."""
 
-    def __init__(self, store: ConfigStore | None = None) -> None:
+    _xiaoluHandoffReceived = Signal(object)
+    _xiaoluOutputNotifyDone = Signal(bool, str)
+
+    def __init__(self, store: ConfigStore | None = None, *, enable_bridge: bool | None = None) -> None:
         super().__init__()
         self.store = store or ConfigStore()
+        use_bridge = (store is None) if enable_bridge is None else enable_bridge
         self.setWindowTitle(f"{__app_name__} v{__version__}")
         icon_p = resolve_asset_path("app_icon.ico") or resolve_asset_path("app_icon.png")
         if icon_p is not None:
@@ -222,6 +259,7 @@ class MainWindow(QMainWindow):
         self.setAcceptDrops(True)
 
         self.undo_stack = QUndoStack(self)
+        self._session_project = ""
         self.tasks: list[EpisodeTask] = []
         self.results: dict[str, PipelineResult] = {}
         self.current_task_id: str = ""
@@ -241,11 +279,44 @@ class MainWindow(QMainWindow):
         self._loading_project_ui: bool = False
         self._handled_missing_model_tasks: set[str] = set()
         self._last_known_lang: str = "zh"
+        self._last_xiaolu_ctx_mtime: float = -1.0
+        self._last_synced_resolve_project: str = ""
+        self._deferred_handoffs: list[dict] = []
+        self._pending_resolve_sync: tuple[str, str, str] | None = None
+        self._run_project_id = ""
+        self._run_resolve_id = ""
+        self._run_completed_task_ids: list[str] = []
+        self._master_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="master-script")
+        self._master_future = None
+        self._after_master = None
+        self._master_timer = QTimer(self)
+        self._master_timer.setInterval(100)
+        self._master_timer.timeout.connect(self._finish_master_binding)
 
         self._save_prefs_timer = QTimer(self)
         self._save_prefs_timer.setSingleShot(True)
         self._save_prefs_timer.setInterval(250)
         self._save_prefs_timer.timeout.connect(self._save_project_settings)
+
+        self._xiaoluHandoffReceived.connect(self._on_xiaolu_handoff, Qt.ConnectionType.QueuedConnection)
+        self._xiaoluOutputNotifyDone.connect(self._on_xiaolu_output_notify_done, Qt.ConnectionType.QueuedConnection)
+        self._xiaolu_server: XingJiangBridgeServer | None = None
+        if use_bridge:
+            self._xiaolu_server = XingJiangBridgeServer(
+                on_handoff=lambda payload: self._xiaoluHandoffReceived.emit(payload),
+                get_status=lambda: {
+                    "activeProject": self.store.get_active_project().project_name,
+                    "taskCount": len(self.tasks),
+                    "busy": bool(self._proc_worker and self._proc_worker.isRunning()),
+                },
+            )
+            self._xiaolu_server.start()
+        self._xiaolu_poll_timer = QTimer(self)
+        self._xiaolu_poll_timer.setInterval(2000)
+        self._xiaolu_poll_timer.timeout.connect(self._poll_xiaolu_context)
+        if use_bridge:
+            self._xiaolu_poll_timer.start()
+            QTimer.singleShot(400, self._poll_xiaolu_context)
 
         self._pending_preview_text: str = ""
         self._preview_sync_timer = QTimer(self)
@@ -254,11 +325,17 @@ class MainWindow(QMainWindow):
         self._preview_sync_timer.timeout.connect(self._flush_preview_sample_text)
 
         self._engine_settings_dlg = EngineExportSettingsDialog(self)
+        self._engine_settings_dlg.spellings.clicked.connect(self._edit_asr_spellings)
         self.combo_aligner = self._engine_settings_dlg.combo_aligner
         self.combo_device = self._engine_settings_dlg.combo_device
         self.combo_bit_depth = self._engine_settings_dlg.combo_bit_depth
         self.chk_mux_mp4 = self._engine_settings_dlg.chk_mux_mp4
 
+        self._job_center = None
+        self._video_preview = None
+        self.release_checker = ReleaseChecker(self.store, __version__, self)
+        self.release_checker.message.connect(lambda msg: self.lbl_status.setText(msg))
+        self.release_checker.available.connect(self._show_update)
         self._build_central()
         self._build_statusbar()
         self._load_active_project_to_ui()
@@ -353,6 +430,12 @@ class MainWindow(QMainWindow):
         self.btn_engine_settings = QPushButton("⚙ 引擎与导出")
         self.btn_engine_settings.setToolTip("打开二级设置：配置强制对齐引擎、GPU/CPU 设备、WAV 位深与 MP4 封装")
         self.btn_models = QPushButton("模型与缓存")
+        self.btn_xiaolu_sync = QToolButton()
+        self.btn_xiaolu_sync.setText("🔗 达芬奇联动")
+        self.btn_xiaolu_sync.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.btn_xiaolu_sync.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.btn_xiaolu_sync.setMenu(self._build_xiaolu_menu())
+        self.btn_xiaolu_sync.setToolTip("与小鹿的妙妙工具箱 / DaVinci Resolve 项目联动、剧本库与自动回导")
         self.combo_theme = ThemedComboBox()
         for t_mode in THEME_ORDER:
             self.combo_theme.addItem(THEMES[t_mode].display_name, t_mode)
@@ -363,6 +446,7 @@ class MainWindow(QMainWindow):
         row1.addWidget(self.btn_redo)
         row1.addWidget(self.btn_engine_settings)
         row1.addWidget(self.btn_models)
+        row1.addWidget(self.btn_xiaolu_sync)
         row1.addWidget(self.combo_theme)
         h_lay.addLayout(row1)
 
@@ -421,6 +505,14 @@ class MainWindow(QMainWindow):
             self.act_force_full,
         ):
             stage_menu.addAction(act)
+        stage_menu.addSeparator()
+        stage_menu.addAction("批量任务中心", self._open_job_center)
+        stage_menu.addAction("字幕整体偏移", self._shift_all_cues)
+        stage_menu.addAction("打开视频预览", self._open_video_preview)
+        stage_menu.addAction("本集区间音量 / 字词定位", self._edit_gain_ranges)
+        stage_menu.addAction("导入音频模板", lambda: self._transfer_audio(False))
+        stage_menu.addAction("导出音频模板", lambda: self._transfer_audio(True))
+        stage_menu.addAction("检查软件更新", lambda: self.release_checker.check(True))
         self.btn_stage_actions.setMenu(stage_menu)
 
         self.btn_cancel = QPushButton("取消")
@@ -482,6 +574,7 @@ class MainWindow(QMainWindow):
         self.waveform_widget = WaveformTimelineWidget()
         self.subtitle_editor = SubtitleEditorPanel()
         self.anomaly_log_panel = AnomalyAndLogPanel(embedded=True)
+        self.anomaly_log_panel.recheckRequested.connect(self._recheck_current)
 
         self.center_bottom_tabs = QTabWidget()
         self.center_bottom_tabs.addTab(self.subtitle_editor, "字幕校对编辑 (0)")
@@ -563,6 +656,7 @@ class MainWindow(QMainWindow):
         self.import_panel.scriptBound.connect(self._on_script_bound)
         self.import_panel.taskModeChanged.connect(self._on_task_mode_changed)
         self.import_panel.removeEpisodeRequested.connect(self._on_remove_episode)
+        self.import_panel.extractScriptRequested.connect(self._open_script_extractor)
 
         self.template_panel.templateChanged.connect(self._on_template_changed)
         self.template_panel.batchModeChanged.connect(self._on_batch_mode_changed)
@@ -600,8 +694,42 @@ class MainWindow(QMainWindow):
             self.import_paths(paths)
             event.acceptProposedAction()
 
+    def _save_queue(self):
+        if self._session_project:
+            from drama_studio.queue_session import save_session
+            save_session(self.store.base_dir, self._session_project, self.tasks, self.current_task_id)
+
+    def _save_edit_state(self, tid):
+        from drama_studio.queue_session import save_edit_state
+        task = next((t for t in self.tasks if t.task_id == tid), None)
+        res = self.results.get(tid)
+        if task and res and self._session_project:
+            try:
+                save_edit_state(self.store.base_dir, self._session_project, task, res)
+            except (OSError, ValueError, TypeError) as exc:
+                self.anomaly_log_panel.append_log(f"当前编辑结果暂未保存 · {exc}")
+
+    def _restore_queue(self):
+        pid = self.store.active_project_id
+        if self._session_project == pid:
+            return
+        self._save_queue()
+        from drama_studio.queue_session import load_session
+        try:
+            self.tasks, self.current_task_id = load_session(self.store.base_dir, pid)
+        except (OSError, ValueError, TypeError) as exc:
+            self.anomaly_log_panel.append_log(f"工作队列读取失败：{exc}")
+            self.tasks, self.current_task_id = [], ""
+        self._session_project = pid
+        self.results.clear()
+        self.undo_stack.clear()
+        self.import_panel.set_tasks(self.tasks, self.current_task_id)
+        if self.current_task_id:
+            self._on_episode_selected(self.current_task_id)
+
     def _load_active_project_to_ui(self) -> None:
         self._loading_project_ui = True
+        self._restore_queue()
         try:
             self.combo_project.blockSignals(True)
             self.combo_project.clear()
@@ -615,7 +743,11 @@ class MainWindow(QMainWindow):
             proj = self.store.get_active_project()
             self.template_panel.set_template(proj.active_template, emit_signal=False)
             self.template_panel.chk_unified_batch.setChecked(proj.batch_use_unified_template)
-            self.audio_panel.set_config(proj.audio_config, emit_signal=False)
+            panel_cfg = deepcopy(proj.audio_config)
+            current = next((task for task in self.tasks if task.task_id == self.current_task_id), None)
+            if current and current.local_manual_points is not None:
+                panel_cfg.manual_points = deepcopy(current.local_manual_points)
+            self.audio_panel.set_config(panel_cfg, emit_signal=False)
 
             self.combo_language.blockSignals(True)
             l_idx = self.combo_language.findData(proj.alignment_config.language)
@@ -632,6 +764,13 @@ class MainWindow(QMainWindow):
             self.combo_asr_model.setCurrentIndex(max(0, m_idx))
             self.combo_asr_model.blockSignals(False)
 
+            settings = self._engine_settings_dlg
+            settings.combo_profile.setCurrentIndex(max(0, settings.combo_profile.findData(proj.alignment_config.resource_mode)))
+            threshold = proj.alignment_config.min_script_match_confidence
+            if settings.combo_match.findData(threshold) < 0:
+                settings.combo_match.addItem(f"自定义 {threshold:g}", threshold)
+            settings.combo_match.setCurrentIndex(settings.combo_match.findData(threshold))
+            settings.terms.setText("，".join(proj.alignment_config.protected_terms))
             a_idx = self.combo_aligner.findData(proj.alignment_config.backend)
             if a_idx >= 0:
                 self.combo_aligner.setCurrentIndex(a_idx)
@@ -663,6 +802,8 @@ class MainWindow(QMainWindow):
             self._loading_project_ui = False
         if hasattr(self, "btn_engine_settings"):
             self._refresh_engine_settings_summary()
+        self._refresh_master_script_badge()
+        self._update_stage_strip()
 
     def _sync_project_settings_to_memory(self) -> None:
         if self._loading_project_ui:
@@ -671,11 +812,19 @@ class MainWindow(QMainWindow):
         if not self._suppress_project_template_save:
             cur_tpl = self.template_panel.current_template()
             proj.set_template_for_language(cur_tpl.language, cur_tpl)
-        proj.audio_config = self.audio_panel.current_config()
+        config = self.audio_panel.current_config()
+        current = next((t for t in self.tasks if t.task_id == self.current_task_id), None)
+        if current and current.local_manual_points is not None:
+            config.manual_points = deepcopy(proj.audio_config.manual_points)
+        proj.audio_config = config
         proj.alignment_config.language = self.combo_language.currentData() or "auto"
         proj.alignment_config.asr_model = self.combo_asr_model.currentData() or "auto"
         proj.alignment_config.backend = self.combo_aligner.currentData() or "auto"
         proj.alignment_config.device = self.combo_device.currentData() or "auto"
+        settings = self._engine_settings_dlg
+        proj.alignment_config.resource_mode = settings.combo_profile.currentData() or "balanced"
+        proj.alignment_config.min_script_match_confidence = settings.combo_match.currentData() or .54
+        proj.alignment_config.protected_terms = [t.strip() for t in settings.terms.text().replace("，", ",").split(",") if t.strip()]
         proj.export_config.output_dir = self.edit_out_dir.text().strip()
         exp_scope = self.combo_export_scope.currentData() or "both"
         proj.export_config.export_srt = exp_scope in {"both", "srt_only"}
@@ -748,8 +897,34 @@ class MainWindow(QMainWindow):
             self._load_active_project_to_ui()
 
     def import_paths(self, paths: list[str]) -> None:
+        # Intercept .docx master scripts (either dropped directly or found inside a dropped project root)
+        docx_candidates = self._collect_docx_paths(paths)
+        if docx_candidates:
+            proj = self.store.get_active_project()
+            try:
+                saved = self.store.save_master_library(proj.project_id, docx_candidates)
+                self._refresh_master_script_badge()
+                self.anomaly_log_panel.append_log(
+                    f"已保存 {len(docx_candidates)} 份项目剧本，主剧本为《{saved.name}》。"
+                )
+            except Exception as exc:
+                self.anomaly_log_panel.append_log(f"[主剧本保存失败] {exc}")
+
         new_tasks, unmatched_srts = pair_media_files(paths)
         matched_scripts = assign_script_files_to_tasks(self.tasks, paths) if (not new_tasks and self.tasks) else 0
+
+        if not new_tasks and docx_candidates:
+            bound_cnt = self._auto_extract_and_bind_master_script(self.tasks) if self.tasks else 0
+            if bound_cnt:
+                self.import_panel.set_tasks(self.tasks, self.current_task_id)
+                self._update_stage_strip()
+                self.lbl_status.setText(f"已保存项目主剧本，并自动提取匹配 {bound_cnt} 集台词")
+            else:
+                self.lbl_status.setText(
+                    f"已保存项目主剧本《{docx_candidates[0].name}》（拖入粗剪视频后自动拆集配对）"
+                )
+            self._save_queue()
+            return
 
         if not new_tasks and (unmatched_srts or matched_scripts) and self.tasks:
             for srt_p in unmatched_srts:
@@ -764,6 +939,7 @@ class MainWindow(QMainWindow):
             if matched_scripts:
                 self.anomaly_log_panel.append_log(f"已自动匹配 {matched_scripts} 份台词文稿到剧集任务队列。")
             self.import_panel.set_tasks(self.tasks, self.current_task_id)
+            self._save_queue()
             return
 
         if not new_tasks:
@@ -795,7 +971,11 @@ class MainWindow(QMainWindow):
             if not self.current_task_id:
                 self.current_task_id = added[0].task_id
 
+        auto_bound = self._auto_extract_and_bind_master_script(self.tasks)
+        self._save_queue()
         self.import_panel.set_tasks(self.tasks, self.current_task_id)
+        if auto_bound:
+            self.lbl_status.setText(f"已导入剧集，并自动从项目主剧本拆集配对 {auto_bound} 集台词")
         if len(self.tasks) > 1:
             idx_b = self.combo_run_scope.findData("batch")
             if idx_b >= 0 and len(added) > 1:
@@ -872,6 +1052,24 @@ class MainWindow(QMainWindow):
         task = next((t for t in self.tasks if t.task_id == task_id), None)
         if task is None:
             return
+        project_audio = self.store.get_active_project().audio_config
+        panel_cfg = self.audio_panel.current_config()
+        panel_cfg.manual_points = deepcopy(task.local_manual_points if task.local_manual_points is not None
+                                           else project_audio.manual_points)
+        self.audio_panel.set_config(panel_cfg, emit_signal=False)
+        if task_id not in self.results and self._session_project:
+            from drama_studio.queue_session import load_edit_state
+            try:
+                saved = load_edit_state(self.store.base_dir, self._session_project, task)
+                if saved:
+                    self.results[task_id] = saved
+                    task.media_info = saved.media_info
+                    if not Path(saved.processed_wav_path).is_file():
+                        self.anomaly_log_panel.append_log("已恢复字幕编辑，音频缓存需重新生成。")
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                self.anomaly_log_panel.append_log(f"读取本集编辑状态失败 · {exc}")
+        if self._video_preview and self._video_preview.isVisible():
+            self._video_preview.open_video(task.video_path)
 
         if not self.template_panel.chk_unified_batch.isChecked() and task.template_override:
             self.template_panel.set_template(task.template_override, emit_signal=False)
@@ -920,11 +1118,38 @@ class MainWindow(QMainWindow):
 
     def _on_script_bound(self, task_id: str, script_path: str) -> None:
         task = next((t for t in self.tasks if t.task_id == task_id), None)
-        if task:
-            task.script_path = script_path
-            self.import_panel.set_tasks(self.tasks, task_id)
-            self._update_stage_strip()
-            self.anomaly_log_panel.append_log(f"已手动绑定台词文稿：{Path(script_path).name} -> {task.episode_label}（保留已有 SRT）")
+        if not task:
+            return
+        p = Path(script_path)
+        if p.suffix.lower() in {".docx", ".pdf", ".doc", ".fountain"}:
+            proj = self.store.get_active_project()
+            try:
+                saved = self.store.save_project_master_script(proj.project_id, p)
+                self._refresh_master_script_badge()
+                ep = extract_episode_number(Path(task.video_path).stem)
+                if ep is None:
+                    QMessageBox.information(self, "提示", "该视频文件名中未包含集数，请使用「全剧剧本/拆集」指定范围提取。")
+                    return
+                res = extract_script_episodes(saved, language=proj.script_extract_lang or "auto", episodes={ep},
+                                              review_dir=self.store.project_scripts_dir(proj.project_id), excluded_voices=proj.excluded_script_voices)
+                written = export_extracted_episodes(res, self.store.project_episodes_dir(proj.project_id))
+                if ep in written:
+                    task.script_path = str(written[ep])
+                    self.import_panel.set_tasks(self.tasks, task_id)
+                    self._update_stage_strip()
+                    self.anomaly_log_panel.append_log(
+                        f"已从全剧剧本提取并绑定：{written[ep].name} -> {task.episode_label}"
+                    )
+                    return
+                QMessageBox.information(self, "分集提取", "指定集未提取到所选语言的对白，请打开原文对照。")
+                return
+            except Exception as exc:
+                QMessageBox.warning(self, "剧本读取失败", str(exc))
+                return
+        task.script_path = script_path
+        self.import_panel.set_tasks(self.tasks, task_id)
+        self._update_stage_strip()
+        self.anomaly_log_panel.append_log(f"已手动绑定台词文稿：{p.name} -> {task.episode_label}（保留已有 SRT）")
 
     def _on_task_mode_changed(self, task_id: str, mode_val: str) -> None:
         task = next((t for t in self.tasks if t.task_id == task_id), None)
@@ -960,6 +1185,8 @@ class MainWindow(QMainWindow):
                     self._suppress_project_template_save = False
             self._update_stage_strip()
 
+        self._save_queue()
+
     def _on_template_changed(self, tpl: SubtitleTemplate) -> None:
         if not self.template_panel.chk_unified_batch.isChecked() and self.current_task_id:
             task = next((t for t in self.tasks if t.task_id == self.current_task_id), None)
@@ -981,7 +1208,12 @@ class MainWindow(QMainWindow):
         batch: bool | None = None,
         stage_action: str = "full",
         force_recompute: bool = False,
+        task_ids=None,
     ) -> None:
+        if self._master_future is not None and self._master_project == self.store.active_project_id:
+            self._after_master = (self.store.active_project_id, batch, stage_action, force_recompute, task_ids)
+            self.lbl_status.setText("正在核对项目剧本，配对完成后开始处理。")
+            return
         if self._proc_worker is not None and self._proc_worker.isRunning():
             QMessageBox.information(self, "处理中", "后台任务正在运行，请等待完成或点击取消。")
             return
@@ -997,7 +1229,11 @@ class MainWindow(QMainWindow):
         else:
             use_batch = batch
 
-        if use_batch:
+        if task_ids is not None:
+            target_tasks = [t for t in self.tasks if t.task_id in task_ids]
+            if not target_tasks:
+                return
+        elif use_batch:
             target_tasks = list(self.tasks)
         else:
             t = next((x for x in self.tasks if x.task_id == self.current_task_id), self.tasks[0])
@@ -1005,7 +1241,7 @@ class MainWindow(QMainWindow):
 
         unified = self.template_panel.chk_unified_batch.isChecked()
         global_tpl = self.template_panel.current_template()
-        global_audio = self.audio_panel.current_config()
+        global_audio = deepcopy(self.store.get_active_project().audio_config)
 
         jobs: list[tuple[EpisodeTask, SubtitleTemplate, AudioLevelingConfig]] = []
         for t in target_tasks:
@@ -1021,11 +1257,18 @@ class MainWindow(QMainWindow):
                 )
             else:
                 tpl = global_tpl
-            acfg = t.audio_config_override or global_audio
+            acfg = deepcopy(t.audio_config_override or global_audio)
+            acfg.gain_ranges = deepcopy(t.gain_ranges)
+            if t.local_manual_points is not None:
+                acfg.manual_points = deepcopy(t.local_manual_points)
             t.status = "pending"
             t.progress = 0.0
             jobs.append((t, deepcopy(tpl), deepcopy(acfg)))
 
+        self._save_queue()
+        self._run_project_id = proj.project_id
+        self._run_resolve_id = proj.resolve_project_id
+        self._run_completed_task_ids.clear()
         self._handled_missing_model_tasks.clear()
         self._last_prog_ui_ts = 0.0
         self._last_prog_pct = -1
@@ -1045,6 +1288,7 @@ class MainWindow(QMainWindow):
             jobs=jobs,
             alignment_cfg=proj.alignment_config,
             export_cfg=proj.export_config,
+            resolve_project_id=proj.resolve_project_id,
             cache_dir=cache_dir,
             work_root=work_root,
             stage_action=stage_action,  # type: ignore[arg-type]
@@ -1053,7 +1297,7 @@ class MainWindow(QMainWindow):
             cache_max_size_mb=cache_max_mb,
         )
         self._proc_worker.taskProgress.connect(self._on_task_progress)
-        self._proc_worker.taskCompleted.connect(self._on_task_completed)
+        self._proc_worker.taskCompleted.connect(self._on_worker_task_completed)
         self._proc_worker.missingModel.connect(self._on_missing_model)
         self._proc_worker.taskFailed.connect(self._on_task_failed)
         self._proc_worker.allFinished.connect(self._on_all_finished)
@@ -1081,17 +1325,31 @@ class MainWindow(QMainWindow):
             if task is not None:
                 self.import_panel.update_task_progress(task_id, task)
 
+    def _on_worker_task_completed(self, task_id: str, result: PipelineResult) -> None:
+        if self._session_project != self._run_project_id:
+            return
+        if not any(task.task_id == task_id for task in self.tasks):
+            return
+        self._on_task_completed(task_id, result)
+        self._run_completed_task_ids.append(task_id)
+
     def _on_task_completed(self, task_id: str, result: PipelineResult) -> None:
         task = next((t for t in self.tasks if t.task_id == task_id), None)
         if task:
-            task.status = "done"
+            blocked = result.delivery_qc.get("status") == "blocked"
+            task.status = "error" if blocked else "done"
+            task.status_message = "交付检查阻止，请检查本集质检报告" if blocked else "处理完成"
+            task.error_message = task.status_message if blocked else ""
             task.progress = 1.0
             task.media_info = result.media_info
             self.import_panel.update_task_progress(task_id, task)
         self.results[task_id] = result
+        self._save_edit_state(task_id)
         if task_id == self.current_task_id:
             self._display_pipeline_result(result)
         self._update_stage_strip()
+
+        self._save_queue()
 
     def _on_missing_model(self, task_id: str, model_id: str, err: str) -> None:
         self._handled_missing_model_tasks.add(task_id)
@@ -1112,6 +1370,8 @@ class MainWindow(QMainWindow):
         if task_id not in self._handled_missing_model_tasks:
             QMessageBox.warning(self, "处理异常", f"{task.episode_label if task else ''} 处理失败：\n{err}")
 
+        self._save_queue()
+
     def _on_all_finished(self, cancelled: bool) -> None:
         self.btn_start.setEnabled(True)
         self.btn_stage_actions.setEnabled(True)
@@ -1124,7 +1384,26 @@ class MainWindow(QMainWindow):
             self.lbl_status.setText("任务已取消")
         else:
             self.progress_bar.setValue(100)
-            self.lbl_status.setText("全部处理与导出完成，结果已就绪（可直接导回达芬奇 Studio 20）")
+            self.lbl_status.setText("批次处理结束，请查看各集导出状态及质检结果")
+            proj = self.store.get_active_project()
+            if (proj.project_id, proj.resolve_project_id) == (self._run_project_id, self._run_resolve_id):
+                self._maybe_push_outputs_to_xiaolu(self._run_completed_task_ids)
+        QTimer.singleShot(0, self._apply_pending_handoffs)
+
+    def _apply_pending_handoffs(self):
+        if not self._deferred_handoffs and self._pending_resolve_sync is None:
+            return
+        if self._proc_worker and self._proc_worker.isRunning():
+            QTimer.singleShot(150, self._apply_pending_handoffs)
+            return
+        if self._pending_resolve_sync is not None:
+            proj_name, proj_dir, resolve_id = self._pending_resolve_sync
+            self._pending_resolve_sync = None
+            self._sync_to_resolve_project(proj_name, proj_dir, resolve_id)
+        if self._deferred_handoffs:
+            self._on_xiaolu_handoff(self._deferred_handoffs.pop(0))
+            if self._deferred_handoffs:
+                QTimer.singleShot(500, self._apply_pending_handoffs)
 
     def _update_stage_strip(self) -> None:
         cur_task = next((t for t in self.tasks if t.task_id == self.current_task_id), None)
@@ -1172,6 +1451,8 @@ class MainWindow(QMainWindow):
         self.audio_panel.set_audio_sources(res.extracted_wav_path, res.processed_wav_path, res.audio_report)
 
         audio_cfg = self.audio_panel.current_config()
+        task = next((t for t in self.tasks if t.task_id == self.current_task_id), None)
+        points = task.local_manual_points if task and task.local_manual_points is not None else audio_cfg.manual_points
         self.waveform_widget.canvas.set_data(
             duration_ms=res.audio_report.duration_ms,
             wf_times_ms=res.waveform_times_ms,
@@ -1182,7 +1463,7 @@ class MainWindow(QMainWindow):
             vad_spans_ms=res.vad_spans_ms,
             cues=res.processed_cues,
             anomalies=res.anomalies,
-            manual_points=audio_cfg.manual_points,
+            manual_points=points,
         )
         self.waveform_widget.sync_scrollbar()
 
@@ -1198,21 +1479,45 @@ class MainWindow(QMainWindow):
                 self._suppress_project_template_save = False
             cur_tpl = target_tpl
 
+        if res.media_info.fps > 0:
+            self.subtitle_editor.frame_rate = Fraction(res.media_info.fps_str or str(res.media_info.fps))
         self.subtitle_editor.set_data(res.processed_cues, cur_tpl)
         self.center_bottom_tabs.setTabText(0, f"字幕校对编辑 ({len(res.processed_cues)})")
-        self.anomaly_log_panel.set_anomalies(res.anomalies)
+        self.anomaly_log_panel.set_anomalies(workbench_issues(res), context=self.current_task_id)
         if res.processed_cues:
             sample = " ".join(c.raw_text for c in res.processed_cues[:3]).strip()
             self.template_panel.set_preview_sample_text(sample)
         self._update_stage_strip()
 
+    @staticmethod
+    def _preserve_pipeline_issues(items):
+        return [a for a in items if (a.cue_index is None and a.anomaly_type.value != "uncovered_speech")
+                or a.anomaly_type.value.startswith("script_")]
+
+    def _recheck_current(self):
+        res = self.results.get(self.current_task_id)
+        if not res:
+            return
+        fresh = run_quality_checks(res.processed_cues, self.template_panel.current_template(), res.vad_spans_ms,
+                                   self._get_cached_16k(res.extracted_wav_path), res.media_info.duration_ms)
+        res.anomalies = self._preserve_pipeline_issues(res.anomalies) + fresh
+        if res.exported_files and res.delivery_qc.get("status") != "pending":
+            res.delivery_qc = verify_delivery(res, res.exported_files, self.store.get_active_project().export_config)
+        self._save_edit_state(self.current_task_id)
+        self.waveform_widget.canvas.anomalies = res.anomalies
+        self.waveform_widget.canvas.update()
+        self.anomaly_log_panel.set_anomalies(workbench_issues(res), context=self.current_task_id)
+        self.lbl_status.setText(f"已按当前字幕和音轨重新检查，共 {len(res.anomalies)} 项提示。")
+
     def _on_cues_edited(self, description: str, before: list[SubtitleCue], after: list[SubtitleCue]) -> None:
         if self.current_task_id not in self.results:
             return
         tid = self.current_task_id
+        previous = self.results[tid]
+        check_source_order = not previous.text_integrity_ok
+        order_issues = [a for a in previous.anomalies if a.anomaly_type == AnomalyType.TEXT_MISMATCH]
 
         def _apply(cues_snapshot: list[SubtitleCue]) -> None:
-            import numpy as np
 
             res = self.results.get(tid)
             if res is None:
@@ -1220,8 +1525,7 @@ class MainWindow(QMainWindow):
             tpl = self.template_panel.current_template()
             cleaned = normalize_cues_for_resolve(deepcopy(cues_snapshot), min_gap_ms=1)
             res.processed_cues = cleaned
-            cached_a16 = self._audio_16k_cache.get(res.extracted_wav_path)
-            audio_16k = cached_a16 if cached_a16 is not None else np.zeros(0, dtype=np.float32)
+            audio_16k = self._get_cached_16k(res.extracted_wav_path)
             sub_anom = run_quality_checks(
                 cleaned,
                 tpl,
@@ -1229,15 +1533,22 @@ class MainWindow(QMainWindow):
                 audio_16k,
                 res.audio_report.duration_ms,
             )
-            audio_anom = [a for a in res.anomalies if a.cue_index is None]
+            audio_anom = self._preserve_pipeline_issues(res.anomalies)
+            if check_source_order:
+                res.text_integrity_ok, _ = verify_text_integrity(res.raw_cues, cleaned)
+                audio_anom = [a for a in audio_anom if a.anomaly_type != AnomalyType.TEXT_MISMATCH]
+                if not res.text_integrity_ok:
+                    audio_anom.extend(order_issues)
             res.anomalies = audio_anom + sub_anom
+            res.delivery_qc = {"status":"pending", "issues":[]}
+            self._save_edit_state(tid)
             if tid == self.current_task_id:
                 self.subtitle_editor.set_data(cleaned, tpl)
                 self.center_bottom_tabs.setTabText(0, f"字幕校对编辑 ({len(cleaned)})")
                 self.waveform_widget.canvas.set_cues(cleaned)
                 self.waveform_widget.canvas.anomalies = res.anomalies
                 self.waveform_widget.canvas.update()
-                self.anomaly_log_panel.set_anomalies(res.anomalies)
+                self.anomaly_log_panel.set_anomalies(workbench_issues(res), context=self.current_task_id)
 
         cmd = ReplaceCuesCommand(description, before, after, _apply)
         self.undo_stack.push(cmd)
@@ -1248,11 +1559,17 @@ class MainWindow(QMainWindow):
         before: list[ManualGainPoint],
         after: list[ManualGainPoint],
     ) -> None:
+        task = next((t for t in self.tasks if t.task_id == self.current_task_id), None)
+        if not task:
+            return
         def _apply(pts: list[ManualGainPoint]) -> None:
-            cfg = self.audio_panel.current_config()
-            cfg.manual_points = deepcopy(pts)
-            self.audio_panel.set_config(cfg, emit_signal=True)
-            self.waveform_widget.canvas.set_manual_points(pts)
+            task.local_manual_points = deepcopy(pts)
+            self._save_queue()
+            if task.task_id == self.current_task_id:
+                cfg = self.audio_panel.current_config()
+                cfg.manual_points = deepcopy(pts)
+                self.audio_panel.set_config(cfg, emit_signal=False)
+                self.waveform_widget.canvas.set_manual_points(pts)
 
         cmd = ReplaceManualGainCommand(description, before, after, _apply)
         self.undo_stack.push(cmd)
@@ -1267,6 +1584,8 @@ class MainWindow(QMainWindow):
             return np.zeros(0, dtype=np.float32)
         sig, sr = sf.read(wav_path, dtype="float32")
         a16 = to_16k_mono(sig, sr)
+        if len(self._audio_16k_cache) >= 3:
+            self._audio_16k_cache.pop(next(iter(self._audio_16k_cache)))
         self._audio_16k_cache[wav_path] = a16
         return a16
 
@@ -1287,6 +1606,7 @@ class MainWindow(QMainWindow):
             vad_spans_ms=res.vad_spans_ms,
             wav_path=res.extracted_wav_path,
             cached_16k=cached_16k,
+            extra_phrases=self.store.get_active_project().alignment_config.protected_terms,
             video_fps=res.media_info.fps if res.media_info else 25.0,
         )
         self._relayout_worker.finishedOk.connect(self._on_relayout_done)
@@ -1319,13 +1639,21 @@ class MainWindow(QMainWindow):
 
         self.audio_panel.release_sources()
         self.lbl_status.setText("正在按新参数与人工增益节点重新计算 48kHz 音频...")
-        cfg = self.audio_panel.current_config()
         bit_depth = self.combo_bit_depth.currentData() or 24
-
+        cfg = self.audio_panel.current_config()
+        task = next((t for t in self.tasks if t.task_id == self.current_task_id), None)
+        if task:
+            cfg.gain_ranges = deepcopy(task.gain_ranges)
+            if task.local_manual_points is not None:
+                cfg.manual_points = deepcopy(task.local_manual_points)
+        from drama_studio.queue_session import result_directory
+        from drama_studio.cache import compute_media_fingerprint
+        folder = result_directory(self.store.base_dir, self._session_project, self.current_task_id)
+        edited_wav = folder / (compute_media_fingerprint(res.media_info.path) + "_人工混音.wav")
         self._relevel_worker = AudioRelevelWorker(
             task_id=self.current_task_id,
             extracted_wav_path=res.extracted_wav_path,
-            output_wav_path=res.processed_wav_path,
+            output_wav_path=str(edited_wav),
             audio_cfg=cfg,
             cues=res.processed_cues,
             vad_spans_ms=res.vad_spans_ms,
@@ -1339,11 +1667,14 @@ class MainWindow(QMainWindow):
         res = self.results.get(task_id)
         if res is None:
             return
+        res.processed_wav_path = self._relevel_worker.output_wav_path
+        res.delivery_qc = {"status":"pending", "issues":[]}
         res.audio_report = out.report
         res.waveform_before_peaks = out.waveform_before_peaks
         res.waveform_after_peaks = out.waveform_after_peaks
         res.gain_curve_times_ms = out.gain_curve_times_ms
         res.gain_curve_db = out.gain_curve_db
+        self._save_edit_state(task_id)
         if task_id == self.current_task_id:
             self._display_pipeline_result(res)
         self.lbl_status.setText(f"音频均衡已更新：{out.report.before_lufs:.1f} → {out.report.after_lufs:.1f} LUFS")
@@ -1376,15 +1707,22 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "提示", "当前集尚未处理完成。")
             return
         self._save_project_settings()
-        cfg = deepcopy(self.store.get_active_project().export_config)
-        if not cfg.output_dir:
-            cfg.output_dir = str(Path(res.media_info.path).parent / "智能修正输出")
+        proj = self.store.get_active_project()
+        cfg = deepcopy(proj.export_config)
+        base = Path(cfg.output_dir) if cfg.output_dir else Path(res.media_info.path).parent / "智能修正输出"
+        cfg.output_dir = str(resolve_output_directory(base, proj.resolve_project_id))
         try:
             exported = export_episode_outputs(
                 res,
                 cfg,
                 progress_cb=lambda m: self.anomaly_log_panel.append_log(m),
             )
+            res.exported_files = exported
+            self._on_task_completed(self.current_task_id, res)
+            if res.delivery_qc.get("status") == "blocked":
+                QMessageBox.warning(self, "交付检查未通过", "请在异常列表中查看具体位置，修复后重新导出。")
+                return
+            self._maybe_push_outputs_to_xiaolu([self.current_task_id], direct_exported=exported)
             files_list = "\n".join(f"• {k.upper()}: {v}" for k, v in exported.items())
             QMessageBox.information(self, "导出成功", f"已导出达芬奇可用文件：\n\n{files_list}")
         except Exception as exc:
@@ -1398,11 +1736,13 @@ class MainWindow(QMainWindow):
     def _open_output_folder(self) -> None:
         res = self.results.get(self.current_task_id)
         target = self.edit_out_dir.text().strip()
-        if not target and res and res.exported_files:
+        if res and res.exported_files:
             any_file = next(iter(res.exported_files.values()))
             target = str(Path(any_file).parent)
         elif not target and self.tasks:
             target = str(Path(self.tasks[0].video_path).parent / "智能修正输出")
+        if target and not (res and res.exported_files):
+            target = str(resolve_output_directory(Path(target), self.store.get_active_project().resolve_project_id))
         if target and Path(target).exists():
             QDesktopServices.openUrl(QUrl.fromLocalFile(target))
         else:
@@ -1429,11 +1769,9 @@ class MainWindow(QMainWindow):
         cues = self.waveform_widget.canvas.cues
         if not cues:
             return
-        hit_idx = -1
-        for idx, cue in enumerate(cues):
-            if cue.start_ms <= ms <= cue.end_ms:
-                hit_idx = idx
-                break
+        hit_idx = self.waveform_widget.canvas.cue_at(ms)
+        if self._video_preview and self._video_preview.isVisible():
+            self._video_preview.caption.setText(cues[hit_idx].effective_text if hit_idx >= 0 else "")
         if hit_idx >= 0 and hit_idx != self._last_scrub_cue_idx:
             self._last_scrub_cue_idx = hit_idx
             self.waveform_widget.canvas.set_selected_cue(hit_idx)
@@ -1531,9 +1869,92 @@ class MainWindow(QMainWindow):
         dlg = ModelManagerDialog(self.store, self, highlight_model_id=highlight_model_id)
         dlg.exec()
 
+    def _open_job_center(self):
+        from drama_studio.gui.widgets.job_center import JobCenter
+        if self._job_center is None:
+            self._job_center = JobCenter(self)
+        self._job_center.show()
+        self._job_center.raise_()
+
+    def _shift_all_cues(self):
+        res = self.results.get(self.current_task_id)
+        if not res or not res.processed_cues:
+            return
+        cues = res.processed_cues
+        lo = -min(c.start_ms for c in cues)
+        hi = res.media_info.duration_ms - max(c.end_ms for c in cues)
+        if hi < lo:
+            return
+        ms, ok = QInputDialog.getInt(self, "字幕整体偏移", "移动毫秒数", 0, lo, hi)
+        if ok and ms:
+            shifted = deepcopy(cues)
+            for c in shifted:
+                c.start_ms += ms
+                c.end_ms += ms
+                for t in c.char_timings:
+                    t.start_ms += ms
+                    t.end_ms += ms
+            self._on_cues_edited("字幕整体偏移", cues, shifted)
+
+    def _open_video_preview(self):
+        from drama_studio.gui.widgets.edit_tools import VideoPreview
+        task = next((t for t in self.tasks if t.task_id == self.current_task_id), None)
+        if not task:
+            return
+        if self._video_preview is None:
+            self._video_preview = VideoPreview(self.audio_panel.player, self)
+        self._video_preview.open_video(task.video_path)
+
+    def _transfer_audio(self, save):
+        from drama_studio.gui.presets import transfer
+        cfg = transfer(self, "audio", self.audio_panel.current_config(), save=save)
+        if cfg:
+            self.audio_panel.set_config(cfg, emit_signal=True)
+
+    def _edit_gain_ranges(self):
+        from drama_studio.gui.widgets.edit_tools import RangeEditor
+        task = next((t for t in self.tasks if t.task_id == self.current_task_id), None)
+        res = self.results.get(self.current_task_id)
+        if not task or not res:
+            self.lbl_status.setText("请先处理并选中一集。")
+            return
+        idx = self.waveform_widget.canvas.selected_cue_idx
+        cue = res.processed_cues[idx] if 0 <= idx < len(res.processed_cues) else None
+        dlg = RangeEditor(cue, task.gain_ranges, res.media_info.duration_ms, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted and task.gain_ranges != dlg.ranges:
+            def apply(ranges):
+                task.gain_ranges = deepcopy(ranges)
+                self._save_queue()
+                if self.current_task_id == task.task_id:
+                    self.lbl_status.setText("已修改本集音量区间，点击「重新应用均衡曲线」试听。")
+            self.undo_stack.push(ReplaceManualGainCommand("修改本集音量区间", task.gain_ranges, dlg.ranges, apply))
+
+    def _show_update(self, version):
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+        if QMessageBox.question(self, "星酱更新", f"发现稳定版本 {version}，打开发布页面？") == QMessageBox.StandardButton.Yes:
+            QDesktopServices.openUrl(QUrl(RELEASES))
+
+    def _edit_asr_spellings(self):
+        from drama_studio.nlp.asr_corrections import read_corrections
+        project = self.store.get_active_project()
+        current = "\n".join(f"{a} → {b}" for a,b in project.alignment_config.asr_corrections.items())
+        while True:
+            current, ok = QInputDialog.getMultiLineText(self, "项目无稿识别纠错词表",
+                "每行填写 识别写法 → 正确写法。仅应用到本项目无剧本识别，报告会保留原识别。", current)
+            if not ok:
+                return
+            try:
+                project.alignment_config.asr_corrections = read_corrections(current)
+            except ValueError as exc:
+                QMessageBox.warning(self, "请检查纠错词表", str(exc))
+                continue
+            self.store.save_projects()
+            return
+
     def _open_engine_settings(self) -> None:
         self._engine_settings_dlg.exec()
-        self._refresh_engine_settings_summary()
+        self._save_project_settings()
 
     def _refresh_engine_settings_summary(self) -> None:
         align_txt = self.combo_aligner.currentText().split("(")[0].strip()
@@ -1561,22 +1982,410 @@ class MainWindow(QMainWindow):
             self._save_prefs_timer.stop()
             self._save_project_settings()
         self._preview_sync_timer.stop()
+        self._xiaolu_poll_timer.stop()
+        if self._xiaolu_server is not None:
+            self._xiaolu_server.stop()
 
-        if self._proc_worker is not None and self._proc_worker.isRunning():
-            self._proc_worker.request_cancel()
-            self._proc_worker.wait(3000)
-        for pw in list(self._probe_workers):
-            if pw.isRunning():
-                pw.requestInterruption()
-                pw.wait(1000)
-        for rw in (self._relevel_worker, self._relayout_worker):
-            if rw is not None and rw.isRunning():
-                rw.requestInterruption()
-                rw.wait(1500)
-
+        workers = [self._proc_worker, *self._probe_workers, self._relevel_worker, self._relayout_worker]
+        running = [worker for worker in workers if worker is not None and worker.isRunning()]
+        if running:
+            for worker in running:
+                if worker is self._proc_worker:
+                    worker.request_cancel()
+                else:
+                    worker.requestInterruption()
+            self.lbl_status.setText("正在保存并等待后台任务退出…")
+            event.ignore()
+            QTimer.singleShot(250, self.close)
+            return
+        self._master_timer.stop()
+        self._master_pool.shutdown(wait=False, cancel_futures=True)
+        self._save_queue()
         app = QApplication.instance()
         if app is not None:
             app.removeEventFilter(self)
         self.audio_panel.release_sources()
         MODEL_POOL.unload_all()
         super().closeEvent(event)
+
+    # ------------------------------------------------------------------
+    # Master Script Extraction & 小鹿的妙妙工具箱 / DaVinci Resolve Linkage
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _collect_docx_paths(paths: list[str]) -> list[Path]:
+        found = []
+        extensions = {".docx", ".pdf", ".doc", ".fountain"}
+        for raw in paths:
+            path = Path(raw)
+            candidates = [path]
+            if path.is_dir():
+                candidates = [p for folder in (path, path / "剧本", path / "文稿", path / "scripts")
+                              if folder.is_dir() for p in sorted(folder.iterdir())]
+            for item in candidates:
+                if (item.is_file() and item.suffix.lower() in extensions
+                        and not item.name.startswith("~$")):
+                    found.append(item.resolve())
+        return list(dict.fromkeys(found))
+
+    def _build_xiaolu_menu(self) -> QMenu:
+        menu = QMenu(self)
+        prefs = self.store.preferences
+
+        self._act_xiaolu_follow = QAction("跟随达芬奇切换项目（同名自动分区与载入剧本）", self, checkable=True)
+        self._act_xiaolu_follow.setChecked(bool(prefs.get("xiaolu_sync_enabled", True)))
+        self._act_xiaolu_follow.toggled.connect(self._on_xiaolu_pref_toggled)
+        menu.addAction(self._act_xiaolu_follow)
+
+        self._act_xiaolu_push = QAction("导出字幕/音频后自动导入达芬奇媒体池", self, checkable=True)
+        self._act_xiaolu_push.setChecked(bool(prefs.get("xiaolu_auto_export_push", True)))
+        self._act_xiaolu_push.toggled.connect(self._on_xiaolu_pref_toggled)
+        menu.addAction(self._act_xiaolu_push)
+
+        self._act_auto_extract = QAction("导入粗剪视频时自动按项目剧本拆集配对", self, checkable=True)
+        self._act_auto_extract.setChecked(bool(prefs.get("auto_extract_on_import", True)))
+        self._act_auto_extract.toggled.connect(self._on_xiaolu_pref_toggled)
+        menu.addAction(self._act_auto_extract)
+
+        menu.addSeparator()
+
+        act_sync_now = QAction("立即读取达芬奇当前项目并同步", self)
+        act_sync_now.triggered.connect(lambda: self._poll_xiaolu_context(force=True))
+        menu.addAction(act_sync_now)
+
+        act_import_rough = QAction("从当前项目「粗剪」目录导入视频", self)
+        act_import_rough.triggered.connect(self._import_active_project_rough_cuts)
+        menu.addAction(act_import_rough)
+
+        act_extract = QAction("打开全剧剧本库与分集提取...", self)
+        act_extract.triggered.connect(self._open_script_extractor)
+        menu.addAction(act_extract)
+
+        menu.addSeparator()
+
+        act_root = QAction("设置短剧项目总目录...", self)
+        act_root.triggered.connect(self._configure_projects_root)
+        menu.addAction(act_root)
+        return menu
+
+    def _on_xiaolu_pref_toggled(self) -> None:
+        self.store.preferences["xiaolu_sync_enabled"] = self._act_xiaolu_follow.isChecked()
+        self.store.preferences["xiaolu_auto_export_push"] = self._act_xiaolu_push.isChecked()
+        self.store.preferences["auto_extract_on_import"] = self._act_auto_extract.isChecked()
+        self.store.save_prefs()
+        self._refresh_master_script_badge()
+        if self._act_xiaolu_follow.isChecked():
+            self._poll_xiaolu_context(force=True)
+
+    def _configure_projects_root(self) -> None:
+        cur = str(self.store.preferences.get("xiaolu_projects_root", ""))
+        folder = QFileDialog.getExistingDirectory(self, "选择短剧项目总目录（例如 D:\\2233bf）", cur)
+        if not folder:
+            return
+        self.store.preferences["xiaolu_projects_root"] = folder
+        self.store.save_prefs()
+        self._refresh_master_script_badge()
+        self.lbl_status.setText(f"已更新项目总目录：{folder}")
+
+    def _refresh_master_script_badge(self) -> None:
+        proj = self.store.get_active_project()
+        saved = proj.master_script_saved_path
+        src = proj.master_script_source
+        chosen = saved if (saved and Path(saved).is_file()) else (src if (src and Path(src).is_file()) else "")
+        if not chosen:
+            root_hint = str(self.store.preferences.get("xiaolu_projects_root", ""))
+            ws, found = discover_project_workspace_and_script(
+                proj.resolve_project_name or proj.project_name,
+                projects_root=root_hint,
+                hint_dir=proj.workspace_dir,
+            )
+            if ws and not proj.workspace_dir:
+                proj.workspace_dir = ws
+            if found:
+                try:
+                    persisted = self.store.save_project_master_script(proj.project_id, found)
+                    chosen = str(persisted)
+                except Exception:
+                    chosen = found
+        auto_on = bool(self.store.preferences.get("auto_extract_on_import", True))
+        if hasattr(self, "import_panel"):
+            self.import_panel.set_master_script_status(chosen, auto_extract=auto_on)
+
+    def _open_script_extractor(self) -> None:
+        dlg = ScriptExtractDialog(self.store, self.tasks, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.apply_binding_requested and dlg.exported_paths:
+            md_files = [str(p) for p in dlg.exported_paths.values()]
+            bound = assign_script_files_to_tasks(self.tasks, md_files)
+            self.import_panel.set_tasks(self.tasks, self.current_task_id)
+            self._update_stage_strip()
+            self.lbl_status.setText(f"已完成剧本拆集，自动配对 {bound} 集台词文稿")
+        self._refresh_master_script_badge()
+
+    def _auto_extract_and_bind_master_script(self, target_tasks: list[EpisodeTask] | None = None) -> int:
+        if not self.store.preferences.get("auto_extract_on_import", True):
+            return 0
+        self._refresh_master_script_badge()
+        proj = self.store.get_active_project()
+        masters = self.store.project_master_paths(proj)
+        if not masters:
+            return 0
+        candidates = target_tasks if target_tasks is not None else self.tasks
+        unbound = [t for t in candidates if not t.script_path and not t.srt_path]
+        if not unbound:
+            return 0
+        ep_nums = {
+            ep
+            for t in unbound
+            for ep in [extract_episode_number(Path(t.video_path).stem)]
+            if ep is not None
+        }
+        if not ep_nums:
+            return 0
+        from drama_studio.nlp.script_extractor import prepare_project_scripts
+        args = (tuple(masters), ep_nums, proj.script_extract_lang or "auto", tuple(proj.excluded_script_voices),
+                self.store.project_scripts_dir(proj.project_id), self.store.project_episodes_dir(proj.project_id))
+        if any(Path(p).is_file() and (Path(p).stat().st_size > 32768 or Path(p).suffix.lower() in {".pdf", ".doc"})
+               for p in masters):
+            if self._master_future:
+                self._master_future.cancel()
+            self._master_project = proj.project_id
+            self._master_sources = tuple(masters)
+            self._master_future = self._master_pool.submit(prepare_project_scripts, *args)
+            self._master_timer.start()
+            self.lbl_status.setText("正在后台按集核对项目剧本…")
+            return 0
+        files, notices = prepare_project_scripts(*args)
+        for notice in notices:
+            self.anomaly_log_panel.append_log(f"[剧本质检] {notice}")
+        bound = assign_script_files_to_tasks(unbound, files) if files else 0
+        if bound:
+            self._save_queue()
+        return bound
+
+    def _finish_master_binding(self):
+        future = self._master_future
+        if future is None or not future.done():
+            return
+        self._master_timer.stop()
+        self._master_future = None
+        deferred, self._after_master = self._after_master, None
+        project = self.store.get_active_project()
+        if project.project_id != self._master_project or tuple(self.store.project_master_paths(project)) != self._master_sources:
+            return
+        try:
+            files, notices = future.result()
+            for notice in notices:
+                self.anomaly_log_panel.append_log(f"[剧本质检] {notice}")
+            free = [t for t in self.tasks if not t.script_path and not t.srt_path]
+            bound = assign_script_files_to_tasks(free, files) if files else 0
+            self.import_panel.set_tasks(self.tasks, self.current_task_id)
+            self._save_queue()
+            self.lbl_status.setText(f"剧本核对完成，本次配对 {bound} 集。")
+        except Exception as exc:
+            self.anomaly_log_panel.append_log(f"项目剧本配对失败 · {exc}")
+            return
+        if deferred and deferred[0] == project.project_id:
+            self._start_processing(batch=deferred[1], stage_action=deferred[2], force_recompute=deferred[3], task_ids=deferred[4])
+
+    def _poll_xiaolu_context(self, *, force: bool = False) -> None:
+        if not force and not self.store.preferences.get("xiaolu_sync_enabled", True):
+            return
+        ctx_file = xiaolu_context_file_path()
+        if not force:
+            if not ctx_file.is_file():
+                return
+            try:
+                mtime = ctx_file.stat().st_mtime
+                if mtime == self._last_xiaolu_ctx_mtime:
+                    return
+                self._last_xiaolu_ctx_mtime = mtime
+            except OSError:
+                return
+
+        ctx = read_xiaolu_context(query_live_http=force)
+        if ctx is None:
+            if force:
+                self.lbl_status.setText("未检测到运行中的小鹿的妙妙工具箱（达芬奇上下文）")
+            return
+        if not ctx.resolve_connected or not ctx.project_name or not ctx.project_id:
+            if hasattr(self, "btn_xiaolu_sync"):
+                self.btn_xiaolu_sync.setText("🔗 达芬奇待机")
+            if force:
+                self.lbl_status.setText("小鹿已运行，但达芬奇暂未连接打开项目")
+            return
+
+        if hasattr(self, "btn_xiaolu_sync"):
+            short_name = ctx.project_name if len(ctx.project_name) <= 10 else ctx.project_name[:9] + "…"
+            self.btn_xiaolu_sync.setText(f"🔗 达芬奇: {short_name}")
+            self.btn_xiaolu_sync.setToolTip(
+                f"当前达芬奇项目：{ctx.project_name}\n目录：{ctx.project_dir or '(未创建)'}"
+            )
+
+        norm_ctx_name = ctx.project_name.strip().lower()
+        if (not force and norm_ctx_name == self._last_synced_resolve_project.lower()
+                and (not ctx.project_id or self.store.get_active_project().resolve_project_id == ctx.project_id)):
+            return
+
+        if self._proc_worker and self._proc_worker.isRunning():
+            self._pending_resolve_sync = (ctx.project_name, ctx.project_dir, ctx.project_id)
+            self.lbl_status.setText(f"检测到达芬奇切换为「{ctx.project_name}」，将在当前任务完成后自动切换项目")
+            return
+        self._sync_to_resolve_project(ctx.project_name, ctx.project_dir, ctx.project_id)
+
+    def _sync_to_resolve_project(self, project_name: str, project_dir: str, resolve_id: str) -> None:
+        self._last_synced_resolve_project = project_name.strip()
+        root_hint = str(self.store.preferences.get("xiaolu_projects_root", ""))
+        ws, found_docx = discover_project_workspace_and_script(
+            project_name,
+            projects_root=root_hint,
+            hint_dir=project_dir,
+        )
+        proj, created = self.store.get_or_create_project_by_name(project_name, workspace_dir=ws or project_dir,
+                                                            resolve_id=resolve_id)
+        if found_docx and not proj.master_script_saved_path:
+            try:
+                self.store.save_project_master_script(proj.project_id, found_docx)
+            except Exception:
+                pass
+        # Switching project cleanly resets task queue if active project ID changed
+        self._load_active_project_to_ui()
+        action_word = "已新建并切换" if created else "已切换到"
+        saved_name = Path(proj.master_script_saved_path).name if proj.master_script_saved_path else "无已存剧本"
+        self.lbl_status.setText(f"{action_word}达芬奇同名项目「{proj.project_name}」（剧本：{saved_name}）")
+        self.anomaly_log_panel.append_log(
+            f"达芬奇项目同步：{action_word}「{proj.project_name}」· 工作区={proj.workspace_dir or '-'} · 主剧本={saved_name}"
+        )
+
+    def _import_active_project_rough_cuts(self) -> None:
+        proj = self.store.get_active_project()
+        root_hint = str(self.store.preferences.get("xiaolu_projects_root", ""))
+        ws = proj.workspace_dir
+        if not ws:
+            ws, _ = discover_project_workspace_and_script(
+                proj.resolve_project_name or proj.project_name,
+                projects_root=root_hint,
+            )
+        rough_dir = Path(ws) / "粗剪" if ws else None
+        if rough_dir is None or not rough_dir.is_dir():
+            QMessageBox.information(
+                self,
+                "未找到粗剪目录",
+                f"当前项目尚未发现「粗剪」目录：{rough_dir or root_hint}\n请先在达芬奇导出粗剪，或手动拖入视频。",
+            )
+            return
+        self.import_paths([str(rough_dir)])
+
+    def _on_xiaolu_handoff(self, payload: object) -> None:
+        if not isinstance(payload, dict):
+            return
+        if payload.get("protocol", 1) != 1:
+            self.anomaly_log_panel.append_log("无法识别工具箱交接协议版本。")
+            return
+        proj_name = str(payload.get("projectName", "") or "").strip()
+        resolve_id = str(payload.get("projectId", "") or "").strip()
+        ws_dir = str(payload.get("workspaceDir", "") or "")
+        rough_dir = str(payload.get("roughCutDir", "") or "")
+        aspect_hint = str(payload.get("aspectHint", "") or "").strip()
+        files = [str(f) for f in (payload.get("files") or []) if f]
+        auto_start = bool(payload.get("autoStart", False))
+
+        if not proj_name or not resolve_id:
+            self.anomaly_log_panel.append_log("已忽略未绑定达芬奇项目 ID 的粗剪请求。")
+            return
+        cur = self.store.get_active_project()
+        if cur.resolve_project_id != resolve_id:
+            if self._proc_worker and self._proc_worker.isRunning():
+                self._deferred_handoffs.append(dict(payload))
+                self.lbl_status.setText(f"已暂存《{proj_name}》的联动请求，当前批次结束后接收。")
+                return
+            self.audio_panel.release_sources()
+            self._sync_to_resolve_project(proj_name, ws_dir, resolve_id)
+
+        if aspect_hint in {"9:16", "16:9"}:
+            cur_tpl = self.template_panel.current_template()
+            if cur_tpl.is_builtin and cur_tpl.language != "en" and cur_tpl.aspect_preset != aspect_hint:
+                self._suppress_project_template_save = True
+                try:
+                    self.template_panel.apply_aspect_preset(aspect_hint)
+                finally:
+                    self._suppress_project_template_save = False
+
+        import_targets = [f for f in files if Path(f).is_file()]
+        if not import_targets and rough_dir and Path(rough_dir).is_dir():
+            import_targets = [rough_dir]
+        if import_targets:
+            self.import_paths(import_targets)
+            self.lbl_status.setText(f"已从小鹿接收 {len(import_targets)} 个粗剪/目录项（{proj_name or '当前项目'}）")
+
+        if self.isMinimized():
+            self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+        if auto_start and import_targets:
+            selected, _ = pair_media_files(import_targets)
+            paths = {Path(task.video_path).resolve() for task in selected}
+            ids = {task.task_id for task in self.tasks
+                   if Path(task.video_path).resolve() in paths and task.status not in {"running", "done"}}
+            if ids:
+                if self._proc_worker and self._proc_worker.isRunning():
+                    self._deferred_handoffs.append(dict(payload))
+                else:
+                    self._start_processing(batch=True, task_ids=ids)
+
+    def _maybe_push_outputs_to_xiaolu(
+        self,
+        task_ids: list[str],
+        *,
+        direct_exported: dict[str, str] | None = None,
+    ) -> None:
+        if not self.store.preferences.get("xiaolu_auto_export_push", True):
+            return
+        blocked = {tid for tid in task_ids if tid in self.results
+                   and self.results[tid].delivery_qc.get("status") in {"blocked", "pending"}}
+        if blocked:
+            self.anomaly_log_panel.append_log(f"交付检查阻止 {len(blocked)} 个任务回传，请查看修正报告。")
+        if direct_exported and blocked:
+            return
+        sync_files: list[str] = []
+        if direct_exported:
+            for k, p in direct_exported.items():
+                if k in {"srt", "wav", "mp4"} and p and Path(p).is_file():
+                    sync_files.append(p)
+        else:
+            for tid in task_ids:
+                res = self.results.get(tid)
+                if res is None or tid in blocked:
+                    continue
+                for k, p in res.exported_files.items():
+                    if k in {"srt", "wav", "mp4"} and p and Path(p).is_file():
+                        sync_files.append(p)
+        if not sync_files:
+            return
+        proj = self.store.get_active_project()
+        proj_name = proj.resolve_project_name or proj.project_name
+
+        resolve_id = proj.resolve_project_id
+        if not resolve_id:
+            self.anomaly_log_panel.append_log("导出已保存；未绑定达芬奇项目 ID，不自动回导。")
+            return
+        folder_name = resolve_output_directory(Path(), resolve_id).name
+        sync_files = [path for path in sync_files if Path(path).resolve().parent.name == folder_name]
+        if not sync_files:
+            self.anomaly_log_panel.append_log("未回导未分项目的历史文件；请在对应项目重新导出。")
+            return
+        def _worker() -> None:
+            from drama_studio.bridge.receipts import deliver_files
+            try:
+                ok, msg = deliver_files(self.store.base_dir / "bridge", proj_name, resolve_id, sync_files)
+            except (OSError, RuntimeError, ValueError) as exc:
+                ok, msg = False, str(exc)
+            self._xiaoluOutputNotifyDone.emit(ok, msg)
+
+        threading.Thread(target=_worker, daemon=True, name="PushOutputsToXiaolu").start()
+
+    def _on_xiaolu_output_notify_done(self, ok: bool, msg: str) -> None:
+        prefix = "达芬奇回导成功" if ok else "达芬奇回导提示"
+        self.anomaly_log_panel.append_log(f"[{prefix}] {msg}")
+        if ok:
+            self.lbl_status.setText(f"已完成处理与导出 · {msg}")

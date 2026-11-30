@@ -10,11 +10,13 @@ from drama_studio.media.ffmpeg_wrapper import SUPPORTED_SUBTITLE_EXTS, SUPPORTED
 from drama_studio.models import EpisodeTask
 
 SUPPORTED_SCRIPT_EXTS = {".md", ".txt"}
+MASTER_SCRIPT_EXTS = {".docx"}
 _IGNORED_SCRIPT_STEMS = {"readme", "index", "summary", "notes", "changelog", "license"}
 
 _EPISODE_NUM_PATTERNS = [
     re.compile(r"第\s*(\d+)\s*[集话回期]"),
-    re.compile(r"(?:^|[^A-Za-z0-9])(?:episode|ep)[_\-\s]*(\d+)(?!\w)", re.IGNORECASE),
+    re.compile(r"(\d+)\s*[集话回期]"),
+    re.compile(r"(?:^|[^A-Za-z0-9])(?:episode|ep)[_\-\s]*(\d+)(?!\d)", re.IGNORECASE),
     re.compile(r"(?:^|[^A-Za-z0-9])(?:s\d+[_\-\s]*)?e[_\-\s]*(\d+)(?=[^A-Za-z0-9]|$)", re.IGNORECASE),
     re.compile(r"(?:^|[_\-\s])(\d{1,4})(?:[_\-\s]|$)"),
 ]

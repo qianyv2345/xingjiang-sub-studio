@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from bisect import bisect_left, bisect_right
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
@@ -58,6 +59,7 @@ class TimelineCanvas(QWidget):
         self.anomalies: list[AnomalyItem] = []
 
         self.cues: list[SubtitleCue] = []
+        self._starts: list[int] = []
         self.selected_cue_idx: int = -1
         self.manual_points: list[ManualGainPoint] = []
         self.theme_mode: str = "light"
@@ -94,13 +96,21 @@ class TimelineCanvas(QWidget):
         self.gain_db = gain_db
         self.vad_spans_ms = vad_spans_ms
         self.cues = deepcopy(cues)
+        self._starts = [cue.start_ms for cue in cues]
         self.anomalies = list(anomalies)
         self.manual_points = deepcopy(manual_points)
         self.update()
 
     def set_cues(self, cues: list[SubtitleCue]) -> None:
         self.cues = deepcopy(cues)
+        self._starts = [cue.start_ms for cue in cues]
         self.update()
+
+    def cue_at(self, ms):
+        i = bisect_right(self._starts, ms) - 1
+        if 0 <= i < len(self.cues) and self.cues[i].start_ms <= ms < self.cues[i].end_ms:
+            return i
+        return -1
 
     def set_manual_points(self, pts: list[ManualGainPoint]) -> None:
         self.manual_points = deepcopy(pts)
@@ -255,12 +265,14 @@ class TimelineCanvas(QWidget):
         mid_y = wr.center().y()
         half_h = wr.height() * 0.43
         if self.wf_times_ms:
-            for idx, t in enumerate(self.wf_times_ms):
-                if t < self.view_start_ms - 40 or t > vis_end_ms + 40:
-                    continue
+            lo = bisect_left(self.wf_times_ms, self.view_start_ms - 40)
+            hi = bisect_right(self.wf_times_ms, vis_end_ms + 40)
+            step = max(1, (hi-lo)//max(w, 1))
+            for idx in range(lo, hi, step):
+                t = self.wf_times_ms[idx]
                 x = self._ms_to_x(t)
-                b_amp = min(1.0, self.wf_before[idx]) * half_h
-                a_amp = min(1.0, self.wf_after[idx]) * half_h if idx < len(self.wf_after) else 0.0
+                b_amp = min(1.0, max(self.wf_before[idx:min(hi,idx+step)])) * half_h
+                a_amp = min(1.0, max(self.wf_after[idx:min(hi,idx+step)])) * half_h if idx < len(self.wf_after) else 0.0
 
                 p.setPen(QPen(before_wf_col, 1.4))
                 p.drawLine(QPointF(x, mid_y - b_amp), QPointF(x, mid_y + b_amp))
@@ -277,9 +289,10 @@ class TimelineCanvas(QWidget):
         if self.gain_times_ms:
             path = QPainterPath()
             started = False
-            for idx, t in enumerate(self.gain_times_ms):
-                if t < self.view_start_ms - 80 or t > vis_end_ms + 80:
-                    continue
+            lo = bisect_left(self.gain_times_ms, self.view_start_ms - 80)
+            hi = bisect_right(self.gain_times_ms, vis_end_ms + 80)
+            for idx in range(lo, hi, max(1, (hi-lo)//max(w, 1))):
+                t = self.gain_times_ms[idx]
                 x = self._ms_to_x(t)
                 y = self._gain_db_to_y(self.gain_db[idx], wr)
                 if not started:

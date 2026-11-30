@@ -8,10 +8,10 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import time
 from typing import Any
 
+from drama_studio.storage import atomic_replace_file
 from drama_studio.align.asr_engine import ASRRunResult
 from drama_studio.align.base import ASRSegment
 from drama_studio.align.engine import (
@@ -38,6 +38,16 @@ def _sha256_text(text: str) -> str:
 def stable_param_hash(payload: Any) -> str:
     serialized = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
     return _sha256_text(serialized)
+
+
+def model_revision(cache_dir: Path, model_id: str) -> str:
+    model = cache_dir / model_id
+    entries = []
+    for file in sorted(model.rglob("*")):
+        if file.is_file() and file.suffix.lower() in {".json", ".yaml", ".txt", ".pt", ".bin", ".onnx", ".safetensors", ".model"} and not file.name.startswith("."):
+            st = file.stat()
+            entries.append((file.relative_to(model).as_posix(), st.st_size, st.st_mtime_ns))
+    return stable_param_hash(entries)
 
 
 def compute_media_fingerprint(video_path: str | Path) -> str:
@@ -91,30 +101,6 @@ def get_episode_cache_dir(cache_root: Path, video_path: str | Path, media_fp: st
     return ep_dir
 
 
-def atomic_replace_file(
-    src: Path,
-    dst: Path,
-    *,
-    retries: int = 10,
-    initial_delay_sec: float = 0.04,
-) -> None:
-    """Atomically replace `dst` with `src`, retrying brief Windows file-handle teardown locks."""
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    last_exc: PermissionError | None = None
-    for attempt in range(max(1, retries)):
-        try:
-            os.replace(src, dst)
-            return
-        except PermissionError as exc:
-            last_exc = exc
-            if attempt < retries - 1:
-                time.sleep(initial_delay_sec * (attempt + 1))
-    src.unlink(missing_ok=True)
-    raise PermissionError(
-        f"无法替换目标文件（可能正被音频播放器、剪辑软件或系统预览占用）：{dst} ({last_exc})"
-    ) from last_exc
-
-
 def atomic_write_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
@@ -135,57 +121,71 @@ def read_json_safe(path: Path) -> Any | None:
         return None
 
 
+_EPISODE_FOLDER = re.compile(r".+_[0-9a-f]{12}$")
+_STAGE_FILE = re.compile(r"(?:align|asr|extracted|layout|processed|script_match|vad)_[0-9a-f]{16}(?:\.meta)?\.(?:json|wav)$")
+
+
+def _stage_groups(root):
+    root = root.resolve()
+    if not root.is_dir():
+        return
+    for folder in root.iterdir():
+        if not _EPISODE_FOLDER.fullmatch(folder.name) or not folder.is_dir() or folder.resolve().parent != root:
+            continue
+        files = [f for f in folder.iterdir() if _STAGE_FILE.fullmatch(f.name) and f.is_file()
+                 and not f.is_symlink() and f.resolve().parent == folder.resolve()]
+        if files:
+            yield folder, files
+
+
 def get_stage_cache_size_mb(cache_root: Path) -> float:
-    if not cache_root.is_dir():
-        return 0.0
-    total = sum(f.stat().st_size for f in cache_root.rglob("*") if f.is_file())
-    return round(total / (1024 * 1024), 1)
+    return round(sum(f.stat().st_size for _, files in _stage_groups(cache_root) for f in files) / (1024 ** 2), 1)
 
 
-def clear_stage_cache(cache_root: Path) -> float:
-    freed = get_stage_cache_size_mb(cache_root)
-    if cache_root.is_dir():
-        for child in list(cache_root.iterdir()):
-            if child.is_dir():
-                shutil.rmtree(child, ignore_errors=True)
-            else:
-                child.unlink(missing_ok=True)
+def _remove_stage_files(folder, files):
+    freed = 0
+    for path in files:
+        try:
+            size = path.stat().st_size
+            path.unlink()
+            freed += size
+        except OSError:
+            continue
+    try:
+        folder.rmdir()  # succeeds only if the directory is empty
+    except OSError:
+        pass
     return freed
 
 
+def clear_stage_cache(cache_root: Path) -> float:
+    from filelock import FileLock, Timeout
+    if not cache_root.is_dir():
+        return 0.0
+    try:
+        with FileLock(str(cache_root / "processing.lock"), timeout=0):
+            return round(sum(_remove_stage_files(d, files) for d, files in _stage_groups(cache_root)) / (1024 ** 2), 1)
+    except Timeout as exc:
+        raise RuntimeError("当前缓存正在处理任务，任务完成后可清理。") from exc
+
+
 def prune_stage_cache(cache_root: Path, max_size_mb: int = 4096, *, protect_dir: Path | None = None) -> int:
-    """Enforce disk quota by evicting least-recently-used episode cache directories."""
-    if not cache_root.is_dir() or max_size_mb <= 0:
+    if max_size_mb <= 0:
         return 0
-    max_bytes = int(max_size_mb) * 1024 * 1024
-    target_bytes = int(max_bytes * 0.85)
-
-    entries: list[tuple[float, int, Path]] = []
-    total_bytes = 0
-    for d in cache_root.iterdir():
-        if not d.is_dir():
-            continue
-        sz = sum(f.stat().st_size for f in d.rglob("*") if f.is_file())
-        total_bytes += sz
-        if protect_dir is not None and d.resolve() == protect_dir.resolve():
-            continue
-        try:
-            mtime = d.stat().st_mtime
-        except OSError:
-            mtime = time.time()
-        entries.append((mtime, sz, d))
-
-    if total_bytes <= max_bytes:
+    groups = [(folder.stat().st_mtime, folder, files, sum(f.stat().st_size for f in files))
+              for folder, files in _stage_groups(cache_root)]
+    total = sum(size for _, _, _, size in groups)
+    limit = max_size_mb * 1024 ** 2
+    if total <= limit:
         return 0
-
-    entries.sort(key=lambda item: item[0])  # oldest first
     removed = 0
-    for _mt, sz, d in entries:
-        if total_bytes <= target_bytes:
+    for _, folder, files, size in sorted(groups, key=lambda entry: entry[0]):
+        if protect_dir is not None and folder.resolve() == protect_dir.resolve():
+            continue
+        total -= _remove_stage_files(folder, files)
+        removed += int(not folder.exists())
+        if total <= limit * 0.85:
             break
-        shutil.rmtree(d, ignore_errors=True)
-        total_bytes -= sz
-        removed += 1
     return removed
 
 

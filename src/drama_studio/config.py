@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from drama_studio.storage import atomic_bytes, write_json
 from typing import Any
 import uuid
 
@@ -24,12 +25,14 @@ def default_app_data_dir() -> Path:
         base = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
         legacy = base / "DramaSubStudio"
         target = base / "XingJiangSubStudio"
-        path = legacy if legacy.exists() and not target.exists() else target
+        target_populated = (target / "projects.json").is_file() or (target / "preferences.json").is_file()
+        path = legacy if legacy.exists() and not target_populated else target
     else:
         base = Path.home() / ".config"
         legacy = base / "DramaSubStudio"
         target = base / "XingJiangSubStudio"
-        path = legacy if legacy.exists() and not target.exists() else target
+        target_populated = (target / "projects.json").is_file() or (target / "preferences.json").is_file()
+        path = legacy if legacy.exists() and not target_populated else target
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -70,6 +73,10 @@ class ConfigStore:
             "window_geometry": None,
             "use_modelscope_mirror": True,
             "theme_mode": "light",
+            "xiaolu_sync_enabled": True,
+            "xiaolu_auto_export_push": True,
+            "xiaolu_projects_root": "",
+            "auto_extract_on_import": True,
         }
         self.load_all()
 
@@ -99,10 +106,7 @@ class ConfigStore:
 
     def save_templates(self) -> None:
         custom = [t.to_dict() for t in self.templates if not t.is_builtin]
-        self.templates_path.write_text(
-            json.dumps(custom, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        write_json(self.templates_path, custom)
 
     def add_or_update_template(self, tpl: SubtitleTemplate) -> SubtitleTemplate:
         if tpl.is_builtin:
@@ -165,10 +169,7 @@ class ConfigStore:
             "active_project_id": self.active_project_id,
             "projects": {pid: proj.to_dict() for pid, proj in self.projects.items()},
         }
-        self.projects_path.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        write_json(self.projects_path, payload)
 
     def get_active_project(self) -> ProjectConfig:
         return self.projects[self.active_project_id]
@@ -186,6 +187,106 @@ class ConfigStore:
             self.active_project_id = project_id
             self.save_projects()
         return self.projects[self.active_project_id]
+
+    def get_or_create_project_by_name(
+        self,
+        name: str,
+        *,
+        workspace_dir: str = "",
+        resolve_id: str = "",
+    ) -> tuple[ProjectConfig, bool]:
+        """Find a project matching Resolve/display name, or create and activate a new one."""
+        clean = name.strip() or "未命名项目"
+        norm = clean.lower()
+        project = next((p for p in self.projects.values() if resolve_id and p.resolve_project_id == resolve_id), None)
+        if project is None:
+            project = next((p for p in self.projects.values()
+                            if norm in (p.resolve_project_name.lower(), p.project_name.lower())
+                            and not resolve_id and not p.resolve_project_id), None)
+        if project is not None:
+            project.resolve_project_name = clean
+            if resolve_id:
+                project.resolve_project_id = resolve_id
+            if workspace_dir and not project.workspace_dir:
+                project.workspace_dir = workspace_dir
+            self.active_project_id = project.project_id
+            self.save_projects()
+            return project, False
+        proj = self.create_project(clean)
+        proj.resolve_project_name = clean
+        proj.resolve_project_id = resolve_id
+        if workspace_dir:
+            proj.workspace_dir = workspace_dir
+        self.save_projects()
+        return proj, True
+
+    def project_scripts_dir(self, project_id: str) -> Path:
+        d = self.base_dir / "project_scripts" / project_id
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def project_episodes_dir(self, project_id: str) -> Path:
+        proj = self.projects.get(project_id)
+        if proj and proj.extracted_scripts_dir:
+            d = Path(proj.extracted_scripts_dir)
+            d.mkdir(parents=True, exist_ok=True)
+            return d
+        d = self.project_scripts_dir(project_id) / "episodes"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def current_master_script(self, project):
+        source = Path(project.master_script_source) if project.master_script_source else None
+        if source and source.is_file():
+            return str(source)
+        return project.master_script_saved_path or ""
+
+    def save_project_master_script(self, project_id: str, source_path: str | Path) -> Path:
+        """Persist a local copy of a project's master .docx script for automatic reuse."""
+        src = Path(source_path)
+        if not src.is_file():
+            raise FileNotFoundError(f"剧本文件不存在：{src}")
+        proj = self.projects[project_id]
+        scripts_dir = self.project_scripts_dir(project_id)
+        dest = scripts_dir / src.name
+        if src.resolve() != dest.resolve():
+            atomic_bytes(dest, src.read_bytes())
+        proj.master_script_library = []
+        proj.master_script_source = str(src)
+        proj.master_script_saved_path = str(dest)
+        if not proj.extracted_scripts_dir:
+            proj.extracted_scripts_dir = str(scripts_dir / "episodes")
+        self.save_projects()
+        return dest
+
+    def save_master_library(self, project_id, paths):
+        """A single import replaces the active master. A multi-selection binds by unambiguous episode."""
+        import hashlib
+        paths = list(dict.fromkeys(Path(path).resolve() for path in paths))
+        if len(paths) == 1:
+            return self.save_project_master_script(project_id, paths[0])
+        project = self.projects[project_id]
+        folder = self.project_scripts_dir(project_id)
+        entries = []
+        for path in paths:
+            key = hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:16]
+            dest = folder / "library" / key / path.name
+            atomic_bytes(dest, path.read_bytes())
+            entries.append({"source": str(path), "copy": str(dest)})
+        project.master_script_source = entries[0]["source"]
+        project.master_script_saved_path = entries[0]["copy"]
+        project.master_script_library = entries
+        if not project.extracted_scripts_dir:
+            project.extracted_scripts_dir = str(folder / "episodes")
+        self.save_projects()
+        return Path(entries[0]["copy"])
+
+    def project_master_paths(self, project):
+        if not project.master_script_library:
+            source = self.current_master_script(project)
+            return [source] if source else []
+        return [entry["source"] if Path(entry["source"]).is_file() else entry["copy"]
+                for entry in project.master_script_library]
 
     def delete_project(self, project_id: str) -> bool:
         if project_id == "default" or project_id not in self.projects:
@@ -207,7 +308,4 @@ class ConfigStore:
         Path(self.preferences["work_cache_dir"]).mkdir(parents=True, exist_ok=True)
 
     def save_prefs(self) -> None:
-        self.prefs_path.write_text(
-            json.dumps(self.preferences, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        write_json(self.prefs_path, self.preferences)

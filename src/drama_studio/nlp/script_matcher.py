@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
+from functools import lru_cache
 import re
 from typing import Any
 
@@ -27,10 +28,10 @@ _EN_CONTRACTIONS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bwanna\b"), "want to"),
     (re.compile(r"\bgotta\b"), "got to"),
     (re.compile(r"\b'cause\b"), "because"),
-    (re.compile(r"\bdr\.\b"), "doctor"),
-    (re.compile(r"\bmr\.\b"), "mister"),
-    (re.compile(r"\bmrs\.\b"), "misses"),
-    (re.compile(r"\bms\.\b"), "miss"),
+    (re.compile(r"\bdr\.(?=\s|$)"), "doctor"),
+    (re.compile(r"\bmr\.(?=\s|$)"), "mister"),
+    (re.compile(r"\bmrs\.(?=\s|$)"), "misses"),
+    (re.compile(r"\bms\.(?=\s|$)"), "miss"),
     (re.compile(r"n't\b"), " not"),
     (re.compile(r"'re\b"), " are"),
     (re.compile(r"'ve\b"), " have"),
@@ -78,6 +79,7 @@ class ScriptMatchResult:
             "skipped_lines": self.skipped_script_turns[:50],
             "extra_audio": self.extra_audio_segments[:50],
             "duplicate_lines": self.duplicate_lines[:50],
+            "wording_conflicts": [d for d in self.details if d.get("text_source") == "asr_conflict"],
         }
 
 
@@ -110,6 +112,18 @@ def normalize_for_matching(text: str, language: str = "auto") -> tuple[str, list
     # Tokens mix CJK single chars + ASCII words
     tokens = re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]", zh_norm)
     return "".join(chars), tokens
+
+
+@lru_cache(maxsize=2048)
+def _pronunciation(text: str):
+    from pypinyin import lazy_pinyin
+    return tuple(lazy_pinyin(text))
+
+
+def _agrees(asr: str, script: str, lang: str) -> bool:
+    a, _ = normalize_for_matching(asr, lang)
+    b, _ = normalize_for_matching(script, lang)
+    return a == b or (lang == "zh" and len(a) == len(b) and _pronunciation(a) == _pronunciation(b))
 
 
 def compute_text_similarity(
@@ -301,7 +315,7 @@ def match_asr_to_script(
     - Establishes explicit anomalies for extra spoken audio, missing script lines, and duplicates.
     """
     units = _build_script_units(script_doc)
-    if not asr_segments or not units:
+    if not asr_segments:
         anomalies: list[AnomalyItem] = []
         skipped = [
             {"turn_id": t.turn_id, "speaker": t.speaker, "text": t.raw_line}
@@ -585,20 +599,8 @@ def match_asr_to_script(
         len_r = min(la, lu) / max(1, max(la, lu))
         if len_r < 0.65:
             return None
-        shared = len(set(a_norm_s) & set(u_norm_s))
-        sim_val = compute_text_similarity(a_norm_s, a_tok_s, u_norm_s, u_obj.norm_tokens, u_obj.language)
-        if shared >= 1:
-            if not allow_zero_overlap and shared < max(1, (min(la, lu) + 1) // 3):
-                return None
-            return max(0.68, sim_val)
-        if (
-            allow_zero_overlap
-            and u_obj.language == "zh"
-            and 2 <= la <= 5
-            and 2 <= lu <= 5
-            and abs(la - lu) <= 1
-        ):
-            return max(0.68, sim_val)
+        if u_obj.language == "zh" and _agrees(a_norm_s, u_norm_s, "zh"):
+            return max(0.70, compute_text_similarity(a_norm_s, a_tok_s, u_norm_s, u_obj.norm_tokens, "zh"))
         return None
 
     def _any_mid_matches_skipped(mid_ops: list[int], skipped_units: list[int]) -> bool:
@@ -881,6 +883,26 @@ def match_asr_to_script(
         for u in span_units:
             matched_unit_counts[u.unit_idx] = matched_unit_counts.get(u.unit_idx, 0) + 1
 
+        lang = segs_slice[0].language
+        script_text = (" " if lang == "en" else "").join(u.raw_text for u in span_units)
+        if not _agrees(asr_joined_text, script_text, lang):
+            # A positional match establishes the scene, not the exact spoken wording.
+            spoken = asr_joined_text
+            if lang == "zh":
+                spoken = re.sub(r"\d+(?:\.\d+)?", lambda m: _normalize_zh_digits(m[0])
+                                if _normalize_zh_digits(m[0]) in script_text else m[0], spoken)
+            cue_idx = len(cues) + 1
+            cues.append(SubtitleCue(index=cue_idx, start_ms=seg_start_ms, end_ms=seg_end_ms,
+                                    raw_text=spoken, display_text=spoken, turn_id=span_units[0].turn_id,
+                                    confidence=min(0.54, cand.sim, min_seg_conf),
+                                    anomaly_flags=["文稿与实录有差异"], src_win_start_ms=src_w_s, src_win_end_ms=src_w_e))
+            anomalies.append(AnomalyItem(AnomalyType.TEXT_MISMATCH, AnomalySeverity.WARNING, seg_start_ms,
+                                         seg_end_ms, cue_index=cue_idx, message="识别与文稿存在增删或异词，已保留实录识别文字。",
+                                         suggestion="请试听此处并对照文稿。"))
+            details.append({"asr_text": asr_joined_text, "script_text": script_text, "matched": True,
+                            "text_source": "asr_conflict", "sim": round(cand.sim, 3)})
+            continue
+
         # Distribute coarse [seg_start_ms, seg_end_ms] proportionally across matched ScriptUnits
         # (Stage 3 forced alignment will align sibling cues from the same src_win jointly on real audio)
         weights = [max(1, len(u.norm_str)) for u in span_units]
@@ -970,7 +992,7 @@ def match_asr_to_script(
                 start_ms=0,
                 end_ms=asr_segments[-1].end_ms if asr_segments else 1000,
                 cue_index=None,
-                message=f"剧本中有 {len(skipped_turns)} 句台词未在视频音频中出现，已自动跳过（例如：{preview}）",
+                message=f"剧本中有 {len(skipped_turns)} 句未匹配到可靠音频证据（例如：{preview}）",
                 suggestion="粗剪已删掉的台词不会强行生成字幕，可在报告中查看完整缺失清单。",
             )
         )

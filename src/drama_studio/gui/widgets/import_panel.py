@@ -109,6 +109,7 @@ class ImportBatchPanel(QWidget):
     scriptBound = Signal(str, str)
     taskModeChanged = Signal(str, str)  # task_id, mode_value
     removeEpisodeRequested = Signal(str)
+    extractScriptRequested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -135,12 +136,14 @@ class ImportBatchPanel(QWidget):
         self.btn_add_folder = QPushButton("导入剧集文件夹")
         self.btn_bind_script = QPushButton("绑定/切换文稿")
         self.btn_bind_srt = QPushButton("绑定/切换 SRT")
+        self.btn_extract_script = QPushButton("全剧剧本/拆集")
         self.btn_remove = QPushButton("移除选中剧集")
         for b in (
             self.btn_add_files,
             self.btn_add_folder,
             self.btn_bind_script,
             self.btn_bind_srt,
+            self.btn_extract_script,
             self.btn_remove,
         ):
             b.setMinimumWidth(0)
@@ -148,7 +151,8 @@ class ImportBatchPanel(QWidget):
         grid.addWidget(self.btn_add_folder, 0, 1)
         grid.addWidget(self.btn_bind_script, 1, 0)
         grid.addWidget(self.btn_bind_srt, 1, 1)
-        grid.addWidget(self.btn_remove, 2, 0, 1, 2)
+        grid.addWidget(self.btn_extract_script, 2, 0)
+        grid.addWidget(self.btn_remove, 2, 1)
         imp_card.body().addLayout(grid)
         lay.addWidget(imp_card)
 
@@ -156,6 +160,7 @@ class ImportBatchPanel(QWidget):
         self.btn_add_folder.clicked.connect(self._browse_folder)
         self.btn_bind_srt.clicked.connect(self._browse_srt_for_selected)
         self.btn_bind_script.clicked.connect(self._browse_script_for_selected)
+        self.btn_extract_script.clicked.connect(self.extractScriptRequested.emit)
         self.btn_remove.clicked.connect(self._remove_selected)
 
         # Card 2: Batch Queue Table
@@ -212,6 +217,11 @@ class ImportBatchPanel(QWidget):
         self.lbl_script_status.setWordWrap(True)
         info_card.body().addWidget(self.lbl_script_status)
 
+        self.lbl_master_script = QLabel("项目主剧本: 未导入")
+        self.lbl_master_script.setObjectName("MutedLabel")
+        self.lbl_master_script.setWordWrap(True)
+        info_card.body().addWidget(self.lbl_master_script)
+
         track_row = QHBoxLayout()
         track_row.addWidget(QLabel("目标音轨:"))
         self.combo_track = ThemedComboBox()
@@ -236,8 +246,8 @@ class ImportBatchPanel(QWidget):
             self,
             "选择粗剪视频、剧本文稿与可选 SRT",
             "",
-            "媒体·文稿·字幕 (*.mp4 *.mov *.mkv *.avi *.webm *.m4v *.ts *.srt *.md *.txt);;"
-            "视频 (*.mp4 *.mov *.mkv *.avi *.webm *.m4v *.ts);;台词文稿 (*.md *.txt);;SRT 字幕 (*.srt)",
+            "媒体·文稿·字幕 (*.mp4 *.mov *.mkv *.avi *.webm *.m4v *.ts *.srt *.md *.txt *.docx *.pdf *.doc *.fountain);;"
+            "视频 (*.mp4 *.mov *.mkv *.avi *.webm *.m4v *.ts);;台词与全剧剧本 (*.docx *.pdf *.doc *.fountain *.md *.txt);;SRT 字幕 (*.srt)",
         )
         if files:
             self.filesImported.emit(files)
@@ -266,10 +276,20 @@ class ImportBatchPanel(QWidget):
             self,
             "为当前剧集绑定剧本文稿（不会覆盖已绑定的 SRT）",
             "",
-            "剧本文稿 (*.md *.txt);;所有文件 (*.*)",
+            "剧本文稿 (*.md *.txt *.docx *.pdf *.doc *.fountain);;所有文件 (*.*)",
         )
         if file_path:
             self.scriptBound.emit(self._current_task_id, file_path)
+
+    def set_master_script_status(self, script_path: str, auto_extract: bool = True) -> None:
+        if script_path and Path(script_path).is_file():
+            name = Path(script_path).name
+            mode_txt = "自动拆集配对中" if auto_extract else "手动拆集"
+            self.lbl_master_script.setText(f"项目主剧本: {name}（{mode_txt}）")
+            self.lbl_master_script.setToolTip(script_path)
+        else:
+            self.lbl_master_script.setText("项目主剧本: 未绑定（可点击上方「全剧剧本/拆集」或直接拖入）")
+            self.lbl_master_script.setToolTip("")
 
     def _remove_selected(self) -> None:
         if self._current_task_id:

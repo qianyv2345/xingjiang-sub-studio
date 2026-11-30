@@ -14,6 +14,9 @@ binaries = [
 ]
 hiddenimports = []
 datas += collect_data_files('silero_vad')
+datas += collect_data_files('pypinyin')
+for distribution in ('pypdf', 'pypinyin', 'filelock', 'packaging', 'psutil'):
+    datas += copy_metadata(distribution)
 datas += collect_data_files('jieba')
 datas += collect_data_files('jieba_pyfast')
 datas += collect_data_files('librosa')

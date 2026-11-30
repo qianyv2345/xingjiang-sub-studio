@@ -206,8 +206,8 @@ def tokenize_with_pos(text: str, nlp_backend: Literal["auto", "jieba", "hanlp"] 
     return pairs
 
 
-def _is_ascii_word_char(ch: str) -> bool:
-    return ch.isascii() and (ch.isalnum() or ch in {".", "-", "_", "'", "’"})
+def _is_word_char(ch: str) -> bool:
+    return ch.isascii() and ch.isalnum() or ch in "._-'’" or "\u00c0" <= ch <= "\u024f" or "\u0300" <= ch <= "\u036f"
 
 
 def _is_opening_punct(normalized: str, idx: int) -> bool:
@@ -253,7 +253,7 @@ def build_unit_tokens(
         if ch.isspace():
             if spoken_items and not spoken_items[-1][1].endswith(" "):
                 prev_ch, prev_p, prev_l = spoken_items[-1]
-                if prev_ch.isascii() and (prev_ch.isalnum() or prev_ch in {".", "'", "’", "-"}):
+                if _is_word_char(prev_ch):
                     spoken_items[-1] = (prev_ch, prev_p + " ", prev_l)
             i += 1
             continue
@@ -345,9 +345,17 @@ def build_unit_tokens(
     resolved_turns: list[int] = []
     resolved_hints: list[str] = []
     running_turn = 0
-    for idx_sp, (_ch, tp, _lp) in enumerate(spoken_items):
-        t_id = char_turn_ids[idx_sp] if (char_turn_ids is not None and idx_sp < len(char_turn_ids)) else running_turn
-        hint = char_punct_hints[idx_sp] if (char_punct_hints is not None and idx_sp < len(char_punct_hints)) else ""
+    canonical_count = sum(ch not in ALL_PUNCT_CHARS for ch, _, _ in spoken_items)
+    canonical_positions = char_turn_ids is not None and len(char_turn_ids) == canonical_count < len(spoken_items)
+    canonical_index = 0
+    for idx_sp, (ch, tp, _lp) in enumerate(spoken_items):
+        index = canonical_index if canonical_positions else idx_sp
+        t_id = char_turn_ids[index] if (char_turn_ids is not None and index < len(char_turn_ids)) else running_turn
+        hint = char_punct_hints[index] if (char_punct_hints is not None and index < len(char_punct_hints)) else ""
+        if canonical_positions and ch in ALL_PUNCT_CHARS:
+            t_id, hint = (resolved_turns[-1] if resolved_turns else t_id), ""
+        elif canonical_positions:
+            canonical_index += 1
         resolved_turns.append(t_id)
         resolved_hints.append(hint)
         if any(p in STRONG_PUNCT for p in tp) or any(p in STRONG_PUNCT for p in hint):
@@ -407,7 +415,7 @@ def build_unit_tokens(
 
         # Contiguous ASCII word/number characters without separating punctuation/spaces
         has_separator_punct = any(p in (STRONG_PUNCT | SECONDARY_PUNCT | DECORATIVE_PUNCT) for p in tp.strip())
-        if _is_ascii_word_char(ch) and not has_separator_punct and " " not in tp:
+        if _is_word_char(ch) and not has_separator_punct and " " not in tp:
             j = idx + 1
             text_buf = [ch]
             conf_sum = conf
@@ -419,9 +427,9 @@ def build_unit_tokens(
             last_wend = is_wend
             while j < m:
                 nch, ntp, nlp_tok = spoken_items[j]
-                if " " in last_tp or resolved_turns[j] != cur_turn or nlp_tok:
+                if " " in last_tp or nlp_tok or (eff_lang != "en" and resolved_turns[j] != cur_turn):
                     break
-                if _is_ascii_word_char(nch):
+                if _is_word_char(nch):
                     text_buf.append(nch)
                     _ns, ne, nc = item_timings[j]
                     last_end = max(last_end, ne)
@@ -450,7 +458,7 @@ def build_unit_tokens(
                     is_word_end=last_wend,
                     turn_id=cur_turn,
                     script_punct_hint=last_hint,
-                    is_english_word=any(c.isalpha() and c.isascii() for c in word_str),
+                    is_english_word=any(c.isalpha() and _is_word_char(c) for c in word_str),
                 )
             )
             idx = j
@@ -469,7 +477,7 @@ def build_unit_tokens(
                     is_word_end=is_wend,
                     turn_id=cur_turn,
                     script_punct_hint=cur_hint,
-                    is_english_word=ch.isascii() and ch.isalpha(),
+                    is_english_word=_is_word_char(ch) and ch.isalpha(),
                 )
             )
             idx += 1

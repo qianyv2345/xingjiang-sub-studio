@@ -24,3 +24,15 @@
 - **ffmpeg-normalize** (`1.45.0`, MIT): 适合整片线性响度标准化，但难以消除单集内部前小后大、耳语与喊叫或一两字突变的局部响度异常，适合作为参考基线或全局辅助。
 - **WhisperX / sub-align** (`3.8.6` BSD-2-Clause / `0.3.0` MIT): 基于 `wav2vec2-large-xlsr-53-chinese-zh-cn` (~1.2GB) 与 `faster-whisper`，中文字符级边界精度与依赖体积在短剧场景下不如 `FunASR fa-zh` (~160MB) 与 `Qwen3-ForcedAligner-0.6B` (~1.76GB)。
 - **HanLP** (`2.1.7` / `2.1.5`, Apache-2.0): 深度学习中文 NLP 精度高，但模型体积和启动开销大，在当前软件中定位为可选增强后端，默认采用 `jieba + 词性标注 + 保护词典 + 动态规划` 毫秒级离线引擎。
+
+## 本地验证版新增直接使用的组件
+
+| 组件 | 本机版本 | 许可 | 用途 |
+| --- | --- | --- | --- |
+| pypdf | 7.2.0 | BSD-3-Clause | 读取本机 PDF 文字层和页号 |
+| pypinyin | 0.55.0 | MIT | 中文近音候选的拼音核对 |
+| filelock | 4.2.4 | MIT | 任务、GPU、缓存和导出的进程间互斥 |
+| packaging | 24.1 | Apache-2.0 或 BSD-2-Clause | 比较正式发行版本 |
+| psutil | 7.2.2 | BSD-3-Clause | 本地 CPU 和内存采样 |
+
+许可文本随对应 Python 发行包元数据收集进本地构建。

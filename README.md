@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/app_icon.png" alt="星酱声幕 Logo" width="112" />
   <h1>星酱声幕 · XingJiangSubStudio</h1>
-  <p><strong>v1.1.0</strong> · AI 短剧智能音频与字幕修正助手</p>
+  <p><strong>v1.1.1</strong> · AI 短剧智能音频与字幕修正助手</p>
   <p>专为 <strong>Windows 11 + DaVinci Resolve Studio 20 + 剪映</strong> AI 短剧后期工作流设计的本地离线桌面工具（支持 NVIDIA CUDA GPU 加速与 CPU 自动回退）</p>
 </div>
 

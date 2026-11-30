@@ -12,6 +12,7 @@ from drama_studio.align.asr_engine import MissingASRModelError
 from drama_studio.align.engine import MissingAlignerModelError, relayout_cues_with_template
 from drama_studio.audio.leveler import process_voice_leveling
 from drama_studio.audio.vad import to_16k_mono
+from drama_studio.bridge.xiaolu_bridge import resolve_output_directory
 from drama_studio.media.ffmpeg_wrapper import probe_media
 from drama_studio.models import (
     AlignmentConfig,
@@ -63,6 +64,7 @@ class ProcessingWorker(QThread):
         cache_dir: Path,
         work_root: Path,
         *,
+        resolve_project_id: str = "",
         stage_action: StageAction = "full",
         force_recompute: bool = False,
         templates_by_lang: dict[str, SubtitleTemplate] | None = None,
@@ -72,6 +74,7 @@ class ProcessingWorker(QThread):
         self.jobs = jobs
         self.alignment_cfg = deepcopy(alignment_cfg)
         self.export_cfg = deepcopy(export_cfg)
+        self.resolve_project_id = resolve_project_id
         self.cache_dir = cache_dir
         self.work_root = work_root
         self.stage_action: StageAction = stage_action
@@ -102,12 +105,17 @@ class ProcessingWorker(QThread):
                     self.taskProgress.emit(_tid, p, msg)
                     self.logMessage.emit(f"[{task.episode_label}] {msg}")
 
+                export_cfg = deepcopy(self.export_cfg)
+                if self.resolve_project_id:
+                    base = (Path(export_cfg.output_dir) if export_cfg.output_dir else
+                            Path(task.video_path).parent / "智能修正输出")
+                    export_cfg.output_dir = str(resolve_output_directory(base, self.resolve_project_id))
                 result = process_single_episode(
                     task=task,
                     template=tpl,
                     audio_cfg=audio_cfg,
                     alignment_cfg=self.alignment_cfg,
-                    export_cfg=self.export_cfg,
+                    export_cfg=export_cfg,
                     cache_dir=self.cache_dir,
                     work_dir=self.work_root,
                     stage_action=self.stage_action,
@@ -194,6 +202,7 @@ class RelayoutWorker(QThread):
         vad_spans_ms: list[tuple[int, int]],
         wav_path: str,
         cached_16k: object = None,
+        extra_phrases=(),
         video_fps: float = 25.0,
     ) -> None:
         super().__init__()
@@ -204,6 +213,7 @@ class RelayoutWorker(QThread):
         self.vad_spans_ms = list(vad_spans_ms)
         self.wav_path = wav_path
         self.cached_16k = cached_16k
+        self.extra_phrases = tuple(extra_phrases)
         self.video_fps = video_fps
 
     def run(self) -> None:
@@ -226,6 +236,7 @@ class RelayoutWorker(QThread):
                 vad_spans=self.vad_spans_ms,
                 audio_16k=a16,
                 video_fps=self.video_fps,
+                extra_phrases=self.extra_phrases,
             )
             self.finishedOk.emit(self.task_id, self.raw_cues, new_cues, a16)
         except Exception as exc:

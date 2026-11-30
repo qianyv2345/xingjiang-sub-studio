@@ -263,6 +263,10 @@ class TemplateSettingsPanel(QWidget):
         btn_grid.addWidget(self.btn_copy_tpl, 1, 0)
         btn_grid.addWidget(self.btn_del_tpl, 1, 1)
         btn_grid.addWidget(self.btn_reset_default, 1, 2)
+        for column, label, save in ((0, "导入模板", False), (1, "导出模板", True)):
+            button = QPushButton(label)
+            button.clicked.connect(lambda _=False, export=save: self._transfer_template(export))
+            btn_grid.addWidget(button, 2, column)
         tpl_card.body().addLayout(btn_grid)
 
         self.btn_save_tpl.clicked.connect(self._on_save_template)
@@ -766,6 +770,14 @@ class TemplateSettingsPanel(QWidget):
         self._template = deepcopy(saved)
         self.reload_templates_combo(saved.template_id)
         QMessageBox.information(self, "模板已保存", f"自定义模板「{saved.name}」已保存。")
+
+    def _transfer_template(self, save):
+        from drama_studio.gui.presets import transfer
+        tpl = transfer(self, "subtitle", self.current_template(), save=save)
+        if tpl is not None:
+            saved = self.store.add_or_update_template(tpl)
+            self.reload_templates_combo(saved.template_id)
+            self.set_template(saved, emit_signal=True)
 
     def _on_save_as_template(self) -> None:
         name, ok = QInputDialog.getText(

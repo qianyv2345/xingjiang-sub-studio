@@ -11,6 +11,7 @@ from drama_studio.align.base import AlignerOutput
 from drama_studio.align.funasr_aligner import _split_to_char_mapping
 from drama_studio.align.model_manager import is_model_cached
 from drama_studio.align.runtime import (
+    RESOURCE_MODE,
     MODEL_POOL,
     ensure_qwen_windows_safe,
     get_gpu_vram_info,
@@ -135,7 +136,7 @@ class Qwen3AlignerBackend:
 
     @staticmethod
     def _recommended_align_batch_size(used_dev: str) -> int:
-        if not used_dev.startswith("cuda"):
+        if RESOURCE_MODE.get() == "low" or not used_dev.startswith("cuda"):
             return 1
         free_mb = get_gpu_vram_info().get("free_mb", 0)
         if free_mb >= 2400:

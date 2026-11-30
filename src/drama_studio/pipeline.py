@@ -29,6 +29,7 @@ from drama_studio.cache import (
     atomic_write_json,
     compute_file_hash,
     compute_media_fingerprint,
+    model_revision,
     get_episode_cache_dir,
     load_asr_cache,
     load_forced_align_cache,
@@ -62,6 +63,7 @@ from drama_studio.models import (
     TaskMode,
 )
 from drama_studio.nlp.punctuation import detect_text_language
+from drama_studio.nlp.review_store import PARSER_VERSION
 from drama_studio.nlp.script_io import parse_dialogue_script
 from drama_studio.nlp.script_matcher import ScriptMatchResult, match_asr_to_script
 from drama_studio.nlp.srt_io import load_srt
@@ -176,6 +178,57 @@ def process_single_episode(
     cancel_token: CancellationToken | None = None,
     progress_cb: Callable[[float, str], None] | None = None,
 ) -> PipelineResult:
+    from contextlib import ExitStack
+    from tempfile import gettempdir
+    from filelock import FileLock, Timeout
+    from drama_studio.align.runtime import RESOURCE_MODE
+    work_dir.mkdir(parents=True, exist_ok=True)
+    locks = [work_dir / "processing.lock"]
+    if alignment_cfg.device != "cpu":
+        locks.insert(0, Path(gettempdir()) / "xingjiang-gpu-inference.lock")
+    with ExitStack() as held:
+        for path in locks:
+            lock = FileLock(str(path))
+            next_notice = 0.0
+            while True:
+                if cancel_token:
+                    cancel_token.check()
+                try:
+                    lock.acquire(timeout=.25)
+                    held.callback(lock.release)
+                    break
+                except Timeout:
+                    if progress_cb and time.monotonic() >= next_notice:
+                        progress_cb(0.01, "等待本机其他推理或阶段缓存任务完成…")
+                        next_notice = time.monotonic() + 2
+        token = RESOURCE_MODE.set(alignment_cfg.resource_mode)
+        try:
+            return _process_episode(task, template, audio_cfg, alignment_cfg, export_cfg, cache_dir, work_dir,
+                                    stage_action=stage_action, force_recompute=force_recompute, templates_by_lang=templates_by_lang,
+                                    cache_max_size_mb=cache_max_size_mb, cancel_token=cancel_token, progress_cb=progress_cb)
+        finally:
+            try:
+                MODEL_POOL.unload_all()
+            finally:
+                RESOURCE_MODE.reset(token)
+
+
+def _process_episode(
+    task: EpisodeTask,
+    template: SubtitleTemplate,
+    audio_cfg: AudioLevelingConfig,
+    alignment_cfg: AlignmentConfig,
+    export_cfg: ExportConfig,
+    cache_dir: Path,
+    work_dir: Path,
+    *,
+    stage_action: StageAction = "full",
+    force_recompute: bool = False,
+    templates_by_lang: dict[str, SubtitleTemplate] | None = None,
+    cache_max_size_mb: int = 4096,
+    cancel_token: CancellationToken | None = None,
+    progress_cb: Callable[[float, str], None] | None = None,
+) -> PipelineResult:
     """Run complete or stage-scoped episode processing with verifiable stage caching."""
     token = cancel_token or CancellationToken()
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -212,7 +265,7 @@ def process_single_episode(
             "offset": track_offset_ms,
             "v_start": media_info.video_start_time_ms,
             "dur": media_info.duration_ms,
-            "algo_v": 2,
+            "algo_v": 3,
         }
     )
     raw_wav_path = ep_cache / f"extracted_{audio_key}.wav"
@@ -224,11 +277,6 @@ def process_single_episode(
     else:
         _p(0.12, f"使用 FFmpeg 提取音轨 #{track_idx + 1} ({export_cfg.wav_sample_rate}Hz)...")
         tmp_wav = ep_cache / f".tmp_extracted_{audio_key}.wav"
-        target_dur = (
-            max(100, media_info.duration_ms - int(round(media_info.video_start_time_ms)))
-            if media_info.duration_ms > 0 and media_info.video_start_time_ms > 5.0
-            else media_info.duration_ms
-        )
         try:
             extract_audio_to_wav(
                 task.video_path,
@@ -237,7 +285,7 @@ def process_single_episode(
                 sample_rate=export_cfg.wav_sample_rate,
                 bit_depth=export_cfg.wav_bit_depth,
                 sync_offset_ms=track_offset_ms,
-                target_duration_ms=target_dur,
+                target_duration_ms=media_info.duration_ms,
                 video_start_time_ms=media_info.video_start_time_ms,
             )
             atomic_replace_file(tmp_wav, raw_wav_path)
@@ -275,6 +323,8 @@ def process_single_episode(
 
     if eff_mode == TaskMode.SRT_FIX and not (task.srt_path and Path(task.srt_path).is_file()):
         raise RuntimeError("当前选择为「修正已有 SRT」模式，但未提供有效的 SRT 字幕文件。")
+    from drama_studio.media.pairing import extract_episode_number
+    script_episode = extract_episode_number(task.episode_label) or extract_episode_number(Path(task.video_path).stem)
     if eff_mode == TaskMode.SCRIPT_MATCH and not (task.script_path and Path(task.script_path).is_file()):
         raise RuntimeError("当前选择为「文稿匹配」模式，但未提供有效的剧本文稿 (.txt / .md) 文件。")
 
@@ -294,6 +344,8 @@ def process_single_episode(
             {
                 "audio_key": audio_key,
                 "asr_model": resolved_asr_id,
+                "model_revision": model_revision(cache_dir, resolved_asr_id),
+                "profile": alignment_cfg.resource_mode,
                 "lang": req_lang,
                 "enhance": alignment_cfg.enhance_quiet_speech_for_asr,
                 "algo_v": 2,
@@ -343,7 +395,8 @@ def process_single_episode(
 
         if eff_mode == TaskMode.SCRIPT_MATCH:
             script_hash = compute_file_hash(task.script_path)
-            sm_key = stable_param_hash({"asr_key": asr_key, "script_hash": script_hash, "algo_v": 2})
+            sm_key = stable_param_hash({"asr_key": asr_key, "script_hash": script_hash, "threshold": alignment_cfg.min_script_match_confidence,
+                                        "episode": script_episode, "language": req_lang, "parser_version": PARSER_VERSION, "algo_v": 5})
             sm_cache_path = ep_cache / f"script_match_{sm_key}.json"
             force_sm = force_recompute and stage_action in {"full", "script_match_only"}
             cached_sm = None if force_sm else load_script_match_cache(sm_cache_path)
@@ -354,18 +407,25 @@ def process_single_episode(
                 _p(0.42, "命中阶段缓存：复用 ASR-文稿匹配结果")
             else:
                 _p(0.41, "阶段 2/3 · 解析剧本文稿并执行局部序列匹配...")
-                script_doc = parse_dialogue_script(task.script_path)
+                script_doc = parse_dialogue_script(task.script_path, language=req_lang, episode=script_episode)
                 if req_lang == "auto" and script_doc.turns:
                     detected_lang = script_doc.language
-                script_match_res = match_asr_to_script(asr_segments, script_doc)
+                script_match_res = match_asr_to_script(asr_segments, script_doc,
+                                                       min_match_confidence=alignment_cfg.min_script_match_confidence)
                 save_script_match_cache(sm_cache_path, script_match_res)
 
             raw_cues = deepcopy(script_match_res.cues)
             stage2_anomalies.extend(script_match_res.anomalies)
             source_key = f"sm_{sm_key}"
         else:
-            raw_cues = _asr_segments_to_coarse_cues(asr_segments)
-            source_key = f"asr_{asr_key}"
+            from drama_studio.nlp.asr_corrections import apply_corrections
+            corrected, changes = apply_corrections(asr_segments, alignment_cfg.asr_corrections)
+            raw_cues = _asr_segments_to_coarse_cues(corrected)
+            for start, end, original, revised in changes:
+                stage2_anomalies.append(AnomalyItem(AnomalyType.APPROVED_SPELLING, AnomalySeverity.INFO,
+                    start, end, None, f"项目纠错词表 · {original} → {revised}", "可对照原始识别或在字幕编辑中修改。"))
+            source_key = (stable_param_hash([asr_key, alignment_cfg.asr_corrections])
+                          if alignment_cfg.asr_corrections else f"asr_{asr_key}")
     else:
         _p(0.26, "阶段 2/3 · 解析已有 SRT 字幕...")
         raw_cues = load_srt(task.srt_path)
@@ -374,7 +434,8 @@ def process_single_episode(
         srt_hash = compute_file_hash(task.srt_path)
         scr_hash = compute_file_hash(task.script_path) if task.script_path else "none"
         source_key = stable_param_hash(
-            {"srt": srt_hash, "scr": scr_hash, "offset_flag": alignment_cfg.detect_global_offset}
+            {"srt": srt_hash, "scr": scr_hash, "offset_flag": alignment_cfg.detect_global_offset,
+             **({"parser_version": PARSER_VERSION} if task.script_path else {})}
         )
 
     stage_timings["stage2_recognize_match_ms"] = int((time.perf_counter() - t2) * 1000)
@@ -423,9 +484,16 @@ def process_single_episode(
     align_key = stable_param_hash(
         {
             "src": source_key,
+            "audio": audio_key,
+            "fallback": alignment_cfg.allow_vad_fallback,
+            "global_offset": alignment_cfg.detect_global_offset,
+            "terms": alignment_cfg.protected_terms,
             "backend": alignment_cfg.backend,
+            "profile": alignment_cfg.resource_mode,
+            "script_episode": script_episode,
+            "align_models": [model_revision(cache_dir, k) for k in ("qwen3_aligner", "funasr_fa")],
             "lang": detected_lang,
-            "algo_v": 3,
+            "algo_v": 4,
         }
     )
     align_cache_path = ep_cache / f"align_{align_key}.json"
@@ -446,6 +514,7 @@ def process_single_episode(
             alignment_cfg=alignment_cfg,
             cache_dir=cache_dir,
             script_path=task.script_path or None,
+            script_episode=script_episode,
             language=detected_lang,
             apply_script_turns=(eff_mode == TaskMode.SRT_FIX),
             skip_global_offset=(eff_mode != TaskMode.SRT_FIX),
@@ -462,8 +531,9 @@ def process_single_episode(
             "align_key": align_key,
             "tpl": tpl_hash,
             "nlp": alignment_cfg.nlp_backend,
-            "fps": round(media_info.fps or 25.0, 3),
-            "layout_algo_v": 2,
+            "fps": media_info.fps_str or media_info.fps,
+            "qc_threshold": alignment_cfg.low_confidence_threshold,
+            "layout_algo_v": 4,
         }
     )
     layout_cache_path = ep_cache / f"layout_{layout_key}.json"
@@ -587,6 +657,8 @@ def process_single_episode(
                 suggestion="导回达芬奇时间线起点 00:00:00:00 即可音画同步。",
             ),
         )
+    from drama_studio.qc import inspect_source_audio
+    all_anomalies.extend(inspect_source_audio(sig_full, sr_full, vad_spans, level_report))
     if level_report.bgm_or_sfx_risk:
         all_anomalies.insert(
             0,
@@ -660,7 +732,5 @@ def process_single_episode(
 
     # Enforce LRU cache quota protecting current episode cache dir
     prune_stage_cache(work_dir, max_size_mb=cache_max_size_mb, protect_dir=ep_cache)
-    MODEL_POOL.unload_all()
-
     _p(1.0, f"处理完成：输出 {len(result.processed_cues)} 条字幕，异常提示 {len(result.anomalies)} 项。")
     return result

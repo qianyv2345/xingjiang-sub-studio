@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from fractions import Fraction
 import math
 import os
 from pathlib import Path
@@ -80,11 +81,11 @@ def _parse_fps(rate_str: str) -> float:
         try:
             num = float(num_s)
             den = float(den_s)
-            return round(num / den, 3) if den > 0 else 0.0
+            return num / den if den > 0 else 0.0
         except ValueError:
             return 0.0
     try:
-        return round(float(rate_str), 3)
+        return float(rate_str)
     except ValueError:
         return 0.0
 
@@ -131,6 +132,31 @@ def _extract_rotation_degrees(stream: dict) -> int:
             except ValueError:
                 pass
     return 0
+
+
+def _sample_frame_rate_mode(ffprobe, path):
+    from statistics import median
+    try:
+        result = _run_tool([str(ffprobe), "-v", "error", "-select_streams", "v:0",
+                            "-read_intervals", "%+#128", "-show_packets", "-show_entries",
+                            "packet=pts_time", "-of", "json", str(path)], timeout_sec=8)
+        if result.returncode:
+            return "unknown"
+        stamps = sorted({float(row["pts_time"]) for row in json.loads(result.stdout).get("packets", [])
+                         if row.get("pts_time") not in (None, "N/A")})
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return "unknown"
+    # A capped decode-order sample can end with an incomplete reordered GOP.
+    # Resolve's H.264 encoder left a hole at sorted index 125 of 128 on CFR media.
+    if len(stamps) >= 128:
+        stamps = stamps[:96]
+    gaps = [b - a for a, b in zip(stamps[1:-2], stamps[2:-1])]
+    if len(gaps) < 5:
+        return "unknown"
+    usual = median(gaps)
+    if any(abs(gap - usual) > max(0.002, usual * 0.08) for gap in gaps):
+        return "variable_observed"
+    return "sample_uniform"
 
 
 def probe_media(video_path: str | Path) -> MediaInfo:
@@ -185,17 +211,25 @@ def probe_media(video_path: str | Path) -> MediaInfo:
             except ValueError:
                 video_start_ms = 0.0
 
+    # The clip's timeline starts at the first video frame. Container duration
+    # may include a non-zero PTS origin or extend past the final video frame.
     duration_sec = 0.0
-    if fmt.get("duration") is not None:
+    if video_streams:
+        vs = video_streams[0]
         try:
-            duration_sec = float(fmt["duration"])
-        except ValueError:
+            duration_sec = float(int(vs["duration_ts"]) * Fraction(vs["time_base"]))
+        except (ValueError, TypeError, KeyError, ZeroDivisionError):
+            try:
+                duration_sec = float(vs.get("duration") or 0)
+            except ValueError:
+                pass
+    if duration_sec <= 0:
+        try:
+            # For streams without a duration, ffprobe may expose a container
+            # interval beginning at format.start_time (e.g. MPEG-TS).
+            duration_sec = float(fmt.get("duration") or 0) + float(fmt.get("start_time") or 0) - video_start_ms / 1000
+        except (TypeError, ValueError):
             duration_sec = 0.0
-    if duration_sec <= 0 and video_streams and video_streams[0].get("duration"):
-        try:
-            duration_sec = float(video_streams[0]["duration"])
-        except ValueError:
-            pass
     duration_ms = max(0, int(round(duration_sec * 1000.0)))
 
     aspect_ratio, orientation = _compute_aspect_label(width, height)
@@ -249,7 +283,14 @@ def probe_media(video_path: str | Path) -> MediaInfo:
         if len(tracks) > 1:
             warnings.append(f"检测到 {len(tracks)} 条音轨，请在左侧确认用于人声提取的目标音轨。")
 
+    rate_mode = _sample_frame_rate_mode(ffprobe_bin, path) if video_streams else "unknown"
+    if rate_mode == "variable_observed":
+        warnings.append("抽样帧的显示间隔不同，字幕使用源视频时间戳，帧级微调以项目帧率计。")
     return MediaInfo(
+        frame_rate_mode=rate_mode,
+        video_time_base=str(video_streams[0].get("time_base", "")) if video_streams else "",
+        video_frame_count=(int(video_streams[0]["nb_frames"])
+                           if video_streams and str(video_streams[0].get("nb_frames", "")).isdigit() else None),
         path=str(path),
         file_name=path.name,
         format_name=str(fmt.get("format_name") or path.suffix.lstrip(".")),
@@ -288,13 +329,11 @@ def extract_audio_to_wav(
 
     codec = "pcm_s24le" if bit_depth == 24 else "pcm_s16le"
 
-    # aresample=async=1:first_pts=0 automatically pads silence from PTS=0 up to audio stream start_time
-    # (never add extra adelay on top, which previously doubled positive A/V offsets!).
-    # If the video stream itself starts after 0 (video_start_time_ms > 5ms), align to video PTS 0.
-    v_start_samples = max(0, int(round(max(0.0, video_start_time_ms) * sample_rate / 1000.0)))
-    filter_parts: list[str] = [f"aresample=async=1:first_pts={v_start_samples}"]
-    if video_start_time_ms > 5.0:
-        filter_parts.append("asetpts=PTS-STARTPTS")
+    # Subtract the absolute video origin in seconds in the decoder timebase
+    # before changing sample rate. first_pts=0 then pads or trims exactly once.
+    origin_sec = video_start_time_ms / 1000
+    filter_parts = [f"asetpts=PTS-({origin_sec:.9f})/TB",
+                    f"aresample={sample_rate}:async=1:first_pts=0", "asetpts=PTS-STARTPTS"]
 
     if target_duration_ms and target_duration_ms > 0:
         dur_sec = target_duration_ms / 1000.0
@@ -303,6 +342,7 @@ def extract_audio_to_wav(
     cmd = [
         str(ffmpeg_bin),
         "-y",
+        "-copyts",
         "-i", str(video_path),
         "-map", f"0:a:{audio_stream_index}",
         "-vn",
@@ -335,9 +375,10 @@ def mux_audio_with_video(
     if progress_cb:
         progress_cb("正在封装替换音轨的 MP4 (无损复制视频流)...")
 
+    origin = probe_media(video_path).video_start_time_ms / 1000
     cmd = [
         str(ffmpeg_bin),
-        "-y",
+        "-y", "-copyts", "-itsoffset", f"{-origin:.9f}",
         "-i", str(video_path),
         "-i", str(wav_path),
         "-map", "0:v:0",
@@ -347,6 +388,7 @@ def mux_audio_with_video(
         "-b:a", audio_bitrate,
         "-ar", "48000",
         "-movflags", "+faststart",
+        "-avoid_negative_ts", "disabled",
         "-shortest",
         str(out),
     ]

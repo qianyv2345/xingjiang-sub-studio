@@ -12,6 +12,7 @@ import numpy as np
 from drama_studio.align.base import ASRSegment
 from drama_studio.align.model_manager import is_model_cached
 from drama_studio.align.runtime import (
+    RESOURCE_MODE,
     MODEL_POOL,
     ensure_qwen_windows_safe,
     get_gpu_vram_info,
@@ -83,7 +84,7 @@ class Qwen3ASRBackend:
         return 4500 if self.model_id == "qwen3_asr_1.7b" else 2300
 
     def _recommended_batch_size(self, used_dev: str) -> int:
-        if not used_dev.startswith("cuda"):
+        if RESOURCE_MODE.get() == "low" or not used_dev.startswith("cuda"):
             return 1
         vram = get_gpu_vram_info()
         free_mb = vram.get("free_mb", 0)

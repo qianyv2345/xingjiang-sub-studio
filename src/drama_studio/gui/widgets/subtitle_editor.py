@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from fractions import Fraction
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor
@@ -39,6 +40,7 @@ class SubtitleEditorPanel(GlassCard):
         super().__init__("智能断句预览与编辑", badge="共 0 条", parent=parent)
         self._cues: list[SubtitleCue] = []
         self._template: SubtitleTemplate = SubtitleTemplate.preset_portrait_9_16()
+        self.frame_rate = Fraction(25)
         self._updating = False
         self._visible_indices: list[int] = []
         self._theme_mode: str = "light"
@@ -57,15 +59,15 @@ class SubtitleEditorPanel(GlassCard):
 
         self.btn_merge = QPushButton("合并相邻")
         self.btn_split = QPushButton("拆分选中")
-        self.btn_shift_back = QPushButton("-50ms")
-        self.btn_shift_fwd = QPushButton("+50ms")
+        self.btn_shift_back = QPushButton("−1 帧")
+        self.btn_shift_fwd = QPushButton("+1 帧")
         self.btn_relayout = QPushButton("按当前模板重排断句")
         self.btn_relayout.setObjectName("PrimaryButton")
 
         self.btn_merge.clicked.connect(self._merge_selected)
         self.btn_split.clicked.connect(self._split_selected)
-        self.btn_shift_back.clicked.connect(lambda: self._nudge_selected(-50))
-        self.btn_shift_fwd.clicked.connect(lambda: self._nudge_selected(50))
+        self.btn_shift_back.clicked.connect(lambda: self._nudge_frames(-1))
+        self.btn_shift_fwd.clicked.connect(lambda: self._nudge_frames(1))
         self.btn_relayout.clicked.connect(self.relayoutRequested.emit)
 
         bar.addWidget(self.chk_only_anomaly)
@@ -250,8 +252,9 @@ class SubtitleEditorPanel(GlassCard):
         before = deepcopy(self._cues)
         after = deepcopy(self._cues)
         group = after[sel[0] : sel[-1] + 1]
-        merged_raw = " ".join(c.raw_text.replace("\n", " ").strip() for c in group)
-        merged_disp = "".join(c.effective_text.replace("\n", "") for c in group)
+        separator = " " if self._template.language == "en" else ""
+        merged_raw = separator.join(c.raw_text.replace("\n", separator).strip() for c in group)
+        merged_disp = separator.join(c.effective_text.replace("\n", separator).strip() for c in group)
         avg_conf = sum(c.confidence for c in group) / len(group)
 
         merged_cue = SubtitleCue(
@@ -280,7 +283,13 @@ class SubtitleEditorPanel(GlassCard):
             return
         idx = sel[0]
         cue = self._cues[idx]
-        flat = cue.effective_text.replace("\n", "")
+        import re
+        english = self._template.language == "en"
+        separator = " " if english else ""
+        flat = cue.effective_text.replace("\n", separator).strip()
+        if cue.duration_ms < 161:
+            QMessageBox.information(self, "提示", "当前区间不足以容纳两条字幕。")
+            return
         if len(flat) < 2:
             QMessageBox.information(self, "提示", "该字幕字数太少，无法继续拆分。")
             return
@@ -290,20 +299,36 @@ class SubtitleEditorPanel(GlassCard):
         lines = cue.lines()
         if len(lines) >= 2:
             t1 = lines[0]
-            t2 = "".join(lines[1:])
+            t2 = separator.join(lines[1:])
+        elif english:
+            breaks = [match.start() for match in re.finditer(r"\s+", flat)]
+            if not breaks:
+                QMessageBox.information(self, "提示", "单个英文单词应保留完整。")
+                return
+            split = min(breaks, key=lambda pos: abs(pos - len(flat) / 2))
+            t1, t2 = flat[:split].rstrip(), flat[split:].lstrip()
         else:
             mid = len(flat) // 2
             t1 = flat[:mid]
             t2 = flat[mid:]
 
         split_ms = cue.start_ms + int(round(cue.duration_ms * (len(t1) / max(1, len(flat)))))
-        if cue.char_timings and len(cue.char_timings) >= len(t1) and len(t1) > 0:
-            ct_idx = min(len(cue.char_timings) - 1, len(t1) - 1)
+        cut = 0
+        consumed = 0
+        for timing in cue.char_timings:
+            location = t1.casefold().find(timing.char.casefold(), consumed)
+            if location < 0:
+                break
+            consumed = location + len(timing.char)
+            cut += 1
+        if 0 < cut < len(cue.char_timings):
+            ct_idx = cut - 1
             cand_ms = cue.char_timings[ct_idx].end_ms
             if cue.start_ms + 80 <= cand_ms <= cue.end_ms - 80:
                 split_ms = cand_ms
 
-        gap = min(self._template.min_gap_ms, max(10, cue.duration_ms // 8))
+        gap = min(self._template.min_gap_ms, cue.duration_ms - 160, max(1, cue.duration_ms // 8))
+        split_ms = max(cue.start_ms + 80 + gap // 2, min(cue.end_ms - 80 - gap + gap // 2, split_ms))
         c1 = SubtitleCue(
             index=cue.index,
             start_ms=cue.start_ms,
@@ -320,6 +345,11 @@ class SubtitleEditorPanel(GlassCard):
             display_text=t2,
             confidence=cue.confidence,
         )
+        c1.char_timings = deepcopy(cue.char_timings[:cut])
+        c2.char_timings = deepcopy(cue.char_timings[cut:])
+        for part in (c1, c2):
+            part.turn_id = cue.turn_id
+            part.source_cue_indices = list(cue.source_cue_indices)
         new_list = after[:idx] + [c1, c2] + after[idx + 1 :]
         for i, c in enumerate(new_list, start=1):
             c.index = i
@@ -327,7 +357,7 @@ class SubtitleEditorPanel(GlassCard):
         self.cuesEdited.emit(f"拆分第 {idx + 1} 条字幕", before, new_list)
         self._refresh_table()
 
-    def _nudge_selected(self, delta_ms: int) -> None:
+    def _nudge_frames(self, frames: int) -> None:
         sel = self._selected_cue_indices()
         if not sel:
             return
@@ -335,8 +365,12 @@ class SubtitleEditorPanel(GlassCard):
         after = deepcopy(self._cues)
         for idx in sel:
             c = after[idx]
-            c.start_ms = max(0, c.start_ms + delta_ms)
-            c.end_ms = max(c.start_ms + 80, c.end_ms + delta_ms)
+            frame = round(c.start_ms * self.frame_rate / 1000)
+            target = max(0, round((frame + frames) * 1000 / self.frame_rate))
+            delta_ms = target - c.start_ms
+            c.start_ms, c.end_ms = target, c.end_ms + delta_ms
+            for t in c.char_timings:
+                t.start_ms, t.end_ms = max(0, t.start_ms + delta_ms), max(0, t.end_ms + delta_ms)
         self._cues = after
-        self.cuesEdited.emit(f"微调选中字幕时间 ({delta_ms:+d} ms)", before, after)
+        self.cuesEdited.emit(f"微调选中字幕时间 ({frames:+d} 帧)", before, after)
         self._refresh_table()

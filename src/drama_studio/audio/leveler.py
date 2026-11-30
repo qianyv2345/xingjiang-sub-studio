@@ -407,6 +407,14 @@ def process_voice_leveling(
             "人声可能已被前期重度压缩/限幅，继续大幅增益易引入失真或放大底噪。"
         )
 
+    if config.denoise or config.voice_presence:
+        from drama_studio.audio.edits import enhance_voice
+        if bgm_risk:
+            risk_messages.append("检测到混音风险，已跳过可选降噪与人声增强。")
+        else:
+            cleaned = enhance_voice(cleaned, sample_rate, vad_mask, denoise=config.denoise, presence=config.voice_presence)
+            mono = cleaned if cleaned.ndim == 1 else cleaned.mean(axis=1)
+
     # 4. Multi-scale vocal loudness envelope (phrase + syllable micro-envelope)
     phrase_rms = _sliding_rms(mono, sample_rate, config.rms_window_ms)
     micro_rms = _sliding_rms(mono, sample_rate, max(65.0, config.rms_window_ms * 0.25))
@@ -476,6 +484,13 @@ def process_voice_leveling(
         trim_db = float(np.clip(config.target_lufs - post_speech_lufs, -5.0, 5.0))
         leveled = leveled * (10.0 ** (trim_db / 20.0))
         gain_db = gain_db + trim_db
+
+    if config.output_gain_db or config.gain_ranges:
+        from drama_studio.audio.edits import range_gain_db
+        edit = range_gain_db(n_samples, sample_rate, config.gain_ranges) + config.output_gain_db
+        linear = 10.0 ** (edit / 20)
+        leveled *= linear if channels == 1 else linear[:, None]
+        gain_db += edit
 
     # 7. Lookahead true-peak limiter to guarantee zero clipping
     final_audio = _lookahead_true_peak_limiter(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+from contextvars import ContextVar
 import gc
 from pathlib import Path
 import shutil
@@ -10,6 +11,9 @@ import sys
 import threading
 import types
 from typing import Any
+
+
+RESOURCE_MODE = ContextVar("xingjiang_resource_mode", default="balanced")
 
 
 def ensure_qwen_windows_safe() -> None:
@@ -112,6 +116,8 @@ def get_disk_free_mb(path: Path | str) -> float:
 
 def resolve_torch_device(pref: str = "auto", min_free_vram_mb: int = 800) -> str:
     """Select 'cuda:0' or 'cpu' safely based on user preference and current free VRAM."""
+    if RESOURCE_MODE.get() == "low" and pref == "auto":
+        min_free_vram_mb += 1200
     if pref == "cpu":
         return "cpu"
     try:

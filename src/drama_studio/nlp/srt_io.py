@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from dataclasses import replace
 import re
 import pysubs2
 
@@ -95,11 +96,30 @@ def normalize_cues_for_resolve(
                     if end <= start + min_duration_ms:
                         end = start + min_duration_ms
 
-        cue.start_ms = start
-        cue.end_ms = end
-        cue.index = len(result) + 1
-        result.append(cue)
+        result.append(replace(cue, start_ms=start, end_ms=end, index=len(result) + 1))
 
+    return result
+
+
+def frame_aligned_cues(cues: list[SubtitleCue], frame_rate: str) -> list[SubtitleCue]:
+    """Keep relative cue times on frame centers, including fractional-rate timelines."""
+    from fractions import Fraction
+
+    rate = Fraction(frame_rate)
+    if not 1 <= rate <= 240:
+        raise ValueError("字幕帧率无效")
+    scale = 1000 * rate.denominator
+
+    def snap(ms):
+        frame = (2 * ms * rate.numerator + scale) // (2 * scale)
+        return (2 * frame * scale + rate.numerator) // (2 * rate.numerator)
+
+    result = []
+    for cue in normalize_cues_for_resolve(cues):
+        start, end = snap(cue.start_ms), snap(cue.end_ms)
+        if end <= start or result and start < result[-1].end_ms:
+            raise ValueError("字幕落帧后时长不足或重叠")
+        result.append(replace(cue, start_ms=start, end_ms=end))
     return result
 
 
@@ -120,6 +140,6 @@ def save_srt(cues: list[SubtitleCue], output_path: str | Path, *, enforce_resolv
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     content = dumps_srt(cues, enforce_resolve_safe=enforce_resolve_safe)
-    with open(out, "w", encoding="utf-8", newline="\n") as f:
-        f.write(content)
+    from drama_studio.storage import atomic_bytes
+    atomic_bytes(out, content.encode("utf-8"))
     return out

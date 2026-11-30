@@ -248,6 +248,11 @@ def _group_cues_into_windows(
         cur_s, cur_e, cur_cue = item
         gap = cur_s - prev_e
         span_dur = cur_e - cur[0][0]
+        if cur_cue.src_win_start_ms >= 0 and cur_cue.src_win_end_ms > cur_cue.src_win_start_ms:
+            group_start = min(cur[0][0], cur[0][2].src_win_start_ms) if cur[0][2].src_win_start_ms >= 0 else cur[0][0]
+            # Make room for the whole decoded window before accepting its first
+            # sentence. Otherwise its last sentence can be realigned to its beginning.
+            span_dur = max(cur_e, cur_cue.src_win_end_ms) - group_start
         same_asr_win = (
             prev_cue.src_win_start_ms >= 0
             and prev_cue.src_win_start_ms == cur_cue.src_win_start_ms
@@ -341,6 +346,18 @@ def _group_cues_into_windows(
                 clean_text=combined_text,
             )
         )
+    for left, right in zip(windows, windows[1:]):
+        if (left.window_end_ms <= right.window_start_ms or left.cues[-1].src_win_start_ms < 0
+                or right.cues[0].src_win_start_ms < 0):
+            continue
+        # Oversized or overlapping ASR windows still share exactly one boundary,
+        # based on the two adjacent utterances' own timestamps.
+        cut = (left.cues[-1].end_ms + right.cues[0].start_ms) // 2
+        minimum = max(left.window_start_ms + 1, right.window_start_ms)
+        maximum = min(right.window_end_ms - 1, left.window_end_ms)
+        if minimum <= maximum:
+            cut = max(minimum, min(cut, maximum))
+            left.window_end_ms, right.window_start_ms = cut, cut
     return windows
 
 
@@ -394,12 +411,43 @@ def _vad_fallback_align(
     return out
 
 
+def _has_vad_silence_between(
+    prev_end_ms: int,
+    next_start_ms: int,
+    vad_spans: list[tuple[int, int]] | None,
+    *,
+    min_vad_gap_ms: int = 60,
+) -> bool:
+    """Return True when Silero VAD detected a distinct silent pause separating two cues.
+
+    Note: Silero VAD applies 80ms head/tail padding before merging spans, so even a
+    >=60ms inter-VAD gap reflects >=220ms of real acoustic silence.
+    """
+    if not vad_spans or len(vad_spans) < 2:
+        return False
+    gap_lo = prev_end_ms - 60
+    gap_hi = next_start_ms + 60
+    if gap_hi <= gap_lo:
+        return False
+    for vi in range(len(vad_spans) - 1):
+        ve = vad_spans[vi][1]
+        next_vs = vad_spans[vi + 1][0]
+        if next_vs - ve < min_vad_gap_ms:
+            continue
+        overlap = min(gap_hi, next_vs) - max(gap_lo, ve)
+        if overlap >= min_vad_gap_ms:
+            return True
+    return False
+
+
 def _apply_spacing_and_bridge(
     cues: list[SubtitleCue],
     template: SubtitleTemplate,
     duration_ms: int,
+    *,
+    bridged_pairs: set[int] | None = None,
 ) -> list[SubtitleCue]:
-    """Enforce Resolve monotonic non-overlap while bridging intra-sentence gaps to avoid flash frames."""
+    """Enforce Resolve monotonic non-overlap while bridging only pre-approved continuous-speech seams."""
     ordered = normalize_cues_for_resolve(
         cues,
         min_gap_ms=1,
@@ -417,7 +465,12 @@ def _apply_spacing_and_bridge(
         same_turn = (prev.turn_id == nxt.turn_id) and not prev_strong_end
         cur_gap = nxt.start_ms - prev.end_ms
 
-        if template.bridge_sentence_gaps and same_turn and 0 <= cur_gap <= template.bridge_max_gap_ms:
+        if bridged_pairs is not None:
+            can_bridge = idx in bridged_pairs and cur_gap >= 0
+        else:
+            can_bridge = template.bridge_sentence_gaps and same_turn and 0 <= cur_gap <= template.bridge_max_gap_ms
+
+        if can_bridge:
             # Extend right edge right up to nxt.start_ms - 1ms (1ms seam = zero blank frames in Resolve)
             bridged_end = max(prev.end_ms, nxt.start_ms - 1)
             prev.end_ms = min(duration_ms, bridged_end) if duration_ms > 0 else bridged_end
@@ -449,6 +502,7 @@ def _apply_non_invading_padding(
     *,
     video_fps: float = 25.0,
     pad_mask: list[bool] | None = None,
+    vad_spans: list[tuple[int, int]] | None = None,
 ) -> list[SubtitleCue]:
     """Expand head/tail breathing room only into real surrounding silence, never invading adjacent speech."""
     if not cues:
@@ -472,6 +526,7 @@ def _apply_non_invading_padding(
     want_lead = max(0, lead_ms)
     shrink_tail = tail_ms if tail_ms < 0 else 0
     shrink_lead = lead_ms if lead_ms < 0 else 0
+    bridged_pairs: set[int] = set()
 
     for idx in range(n - 1):
         prev = cues[idx]
@@ -488,11 +543,15 @@ def _apply_non_invading_padding(
         prev_stripped = prev.raw_text.strip()
         prev_strong_end = bool(prev_stripped) and prev_stripped[-1] in STRONG_PUNCT
         same_turn = (prev.turn_id == nxt.turn_id) and not prev_strong_end
+        has_real_pause = _has_vad_silence_between(prev_re, nxt_rs, vad_spans)
         will_bridge = (
             template.bridge_sentence_gaps
             and same_turn
+            and not has_real_pause
             and 0 <= eff_gap <= template.bridge_max_gap_ms
         )
+        if will_bridge:
+            bridged_pairs.add(idx)
         req_gap = 1 if will_bridge else max(1, template.min_gap_ms)
         usable = max(0, eff_gap - req_gap)
 
@@ -519,7 +578,7 @@ def _apply_non_invading_padding(
         cue.start_ms = s_ms
         cue.end_ms = max(s_ms + min_keep, e_ms)
 
-    return _apply_spacing_and_bridge(cues, template, duration_ms)
+    return _apply_spacing_and_bridge(cues, template, duration_ms, bridged_pairs=bridged_pairs)
 
 
 def _apply_padding_and_merge(
@@ -528,6 +587,7 @@ def _apply_padding_and_merge(
     duration_ms: int,
     *,
     video_fps: float = 25.0,
+    vad_spans: list[tuple[int, int]] | None = None,
 ) -> list[SubtitleCue]:
     """Apply lead/tail offsets, optional short-cue merging (within same speaker turn), and Resolve bridging."""
     if not cues:
@@ -574,7 +634,14 @@ def _apply_padding_and_merge(
 
     # Expand pre/post breathing room strictly into genuine silence (never invade continuous neighbor words)
     raw_bounds = [(c.start_ms, c.end_ms) for c in merged]
-    return _apply_non_invading_padding(merged, raw_bounds, template, duration_ms, video_fps=video_fps)
+    return _apply_non_invading_padding(
+        merged,
+        raw_bounds,
+        template,
+        duration_ms,
+        video_fps=video_fps,
+        vad_spans=vad_spans,
+    )
 
 
 def run_quality_checks(
@@ -770,6 +837,29 @@ def run_quality_checks(
                 )
             )
 
+    # Identify substantial VAD intervals lying outside displayed cues. Music or
+    # overlapping voices can trigger VAD, so these are review suggestions only.
+    intervals = sorted((cue.start_ms, cue.end_ms) for cue in cues)
+    j = 0
+    for start, end in sorted(vad_spans):
+        start, end = max(0, start), min(duration_ms, end)
+        while j < len(intervals) and intervals[j][1] <= start:
+            j += 1
+        cursor = start
+        k = j
+        gaps = []
+        while k < len(intervals) and intervals[k][0] < end:
+            left, right = intervals[k]
+            if cursor < left:
+                gaps.append((cursor, left))
+            cursor = max(cursor, right)
+            k += 1
+        gaps.append((cursor, end))
+        for left, right in gaps:
+            if right - left >= 650:
+                anomalies.append(AnomalyItem(AnomalyType.UNCOVERED_SPEECH, AnomalySeverity.WARNING,
+                                             left, right, None, "语音检测区间内有一段未被字幕覆盖。",
+                                             "试听确认是否有对白、呼吸声或背景人声。"))
     return anomalies
 
 
@@ -885,6 +975,7 @@ def relayout_cues_with_template(
     audio_16k: np.ndarray,
     nlp_backend: str = "jieba",
     video_fps: float = 25.0,
+    extra_phrases=(),
 ) -> tuple[list[SubtitleCue], list[AnomalyItem], bool]:
     """Re-segment existing aligned cues dynamically when user changes slider or 1L/2L template."""
     out: list[SubtitleCue] = []
@@ -911,6 +1002,7 @@ def relayout_cues_with_template(
                 fallback_end_ms=cue.end_ms,
                 nlp_backend=nlp_backend,  # type: ignore[arg-type]
                 language=template.language,
+                extra_phrases=extra_phrases,
             )
             if tokens:
                 segs = segment_tokens_dp(tokens, template)
@@ -978,6 +1070,7 @@ def relayout_cues_with_template(
         duration_ms,
         video_fps=video_fps,
         pad_mask=pad_mask,
+        vad_spans=vad_spans,
     )
     ok, _ = verify_text_integrity(cues, final_cues)
     anomalies = run_quality_checks(final_cues, template, vad_spans, audio_16k, duration_ms)
@@ -1021,13 +1114,14 @@ def _refine_char_boundaries_with_acoustics(
     if f_end - f_start < 6:
         return
 
-    rms_db = np.full(f_end - f_start, -90.0, dtype=np.float64)
-    for fi in range(f_start, f_end):
-        c_smp = fi * hop_samples
-        seg = audio_16k[max(0, c_smp - half_win) : min(len(audio_16k), c_smp + half_win)]
-        if len(seg) > 0:
-            val = float(np.sqrt(np.mean(seg.astype(np.float64) ** 2)))
-            rms_db[fi - f_start] = 20.0 * np.log10(max(1e-6, val))
+    centers = np.arange(f_start, f_end) * hop_samples
+    left = np.maximum(0, centers - half_win)
+    right = np.minimum(len(audio_16k), centers + half_win)
+    origin = int(left[0])
+    samples = audio_16k[origin:int(right[-1])].astype(np.float64)
+    energy = np.concatenate(([0.0], np.cumsum(samples * samples)))
+    mean_power = (energy[right-origin] - energy[left-origin]) / np.maximum(1, right-left)
+    rms_db = 10.0 * np.log10(np.maximum(1e-12, mean_power))
 
     noise_db = float(np.percentile(rms_db, 12))
     speech_db = float(np.percentile(rms_db, 85))
@@ -1148,6 +1242,7 @@ def run_forced_alignment_only(
     cache_dir: Path,
     *,
     script_path: str | Path | None = None,
+    script_episode: int | None = None,
     language: str = "auto",
     apply_script_turns: bool = True,
     skip_global_offset: bool = False,
@@ -1179,7 +1274,7 @@ def run_forced_alignment_only(
     script_mismatch_ratio: float | None = None
     if apply_script_turns and script_path and Path(script_path).is_file():
         try:
-            script_doc = parse_dialogue_script(script_path)
+            script_doc = parse_dialogue_script(script_path, episode=script_episode, language=alignment_cfg.language)
             if script_doc.characters:
                 register_custom_words(script_doc.characters)
             script_align: ScriptAlignmentResult = align_script_turns_to_cues(
@@ -1230,7 +1325,7 @@ def run_forced_alignment_only(
                         free_mb = torch.cuda.mem_get_info(0)[0] / (1024 * 1024)
                     except Exception:
                         free_mb = 0
-                chosen_be = qwen_be if free_mb >= 2300 else funasr_be
+                chosen_be = qwen_be if alignment_cfg.resource_mode != "low" and free_mb >= 2300 else funasr_be
             elif funasr_be.is_available():
                 chosen_be = funasr_be
             elif qwen_be.is_available():
@@ -1295,7 +1390,7 @@ def run_forced_alignment_only(
 
     aligned_windows: list[AlignedUtteranceData] = []
     used_backend_runtime = aligner_label
-    extra_phrases = list(script_doc.characters) if script_doc is not None else []
+    extra_phrases = list(dict.fromkeys((list(script_doc.characters) if script_doc else []) + alignment_cfg.protected_terms))
 
     try:
         # Run batched alignment upfront when backend supports GPU batching (e.g. Qwen3-ForcedAligner)
@@ -1557,7 +1652,13 @@ def segment_aligned_windows_to_cues(
                 )
         global_turn_base += win_data.max_local_turn + 1
 
-    final_cues = _apply_padding_and_merge(processed_cues, template, duration_ms, video_fps=video_fps)
+    final_cues = _apply_padding_and_merge(
+        processed_cues,
+        template,
+        duration_ms,
+        video_fps=video_fps,
+        vad_spans=vad_spans,
+    )
     integrity_ok, integrity_msg = verify_text_integrity(raw_cues, final_cues)
 
     anomalies = list(align_stage.pre_warnings) + run_quality_checks(

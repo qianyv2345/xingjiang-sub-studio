@@ -13,7 +13,7 @@ from drama_studio.align.base import ASRSegment
 from drama_studio.align.funasr_aligner import FunASRAlignerBackend
 from drama_studio.align.model_manager import is_model_cached
 from drama_studio.align.qwen_asr_backend import Qwen3ASRBackend
-from drama_studio.align.runtime import MODEL_POOL
+from drama_studio.align.runtime import MODEL_POOL, RESOURCE_MODE, get_gpu_vram_info
 from drama_studio.audio.vad import detect_speech_segments
 
 
@@ -252,6 +252,11 @@ def select_asr_model_id(
     warnings: list[str] = []
     lang = (language_pref or "auto").lower()
 
+    if asr_pref == "auto" and RESOURCE_MODE.get() == "precision":
+        if is_model_cached("qwen3_asr_1.7b", cache_dir) and get_gpu_vram_info().get("free_mb", 0) >= 5500:
+            asr_pref = "qwen3_asr_1.7b"
+    if asr_pref == "auto" and RESOURCE_MODE.get() == "low" and lang == "zh" and is_model_cached("funasr_asr", cache_dir):
+        asr_pref = "funasr_asr"
     if asr_pref == "qwen3_asr_1.7b":
         if is_model_cached("qwen3_asr_1.7b", cache_dir):
             return "qwen3_asr_1.7b", warnings

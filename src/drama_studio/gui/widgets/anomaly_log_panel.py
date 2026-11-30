@@ -27,6 +27,7 @@ class AnomalyAndLogPanel(QWidget):
 
     anomalyClicked = Signal(int, object)
     anomaliesCountChanged = Signal(int)
+    recheckRequested = Signal()
 
     def __init__(self, parent: QWidget | None = None, *, embedded: bool = False) -> None:
         super().__init__(parent)
@@ -34,12 +35,15 @@ class AnomalyAndLogPanel(QWidget):
         self._embedded = embedded
         self._anomalies: list[AnomalyItem] = []
         self._theme_mode: str = "light"
+        self._context = ""
+        self._ignored = set()
+        self._all_items = []
         self._build_ui()
 
     def set_theme(self, mode: str) -> None:
         self._theme_mode = mode
         if self._anomalies:
-            self.set_anomalies(self._anomalies)
+            self.set_anomalies(self._all_items)
 
     def _build_ui(self) -> None:
         lay = QVBoxLayout(self)
@@ -67,6 +71,14 @@ class AnomalyAndLogPanel(QWidget):
         hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
         self.table.cellClicked.connect(self._on_cell_clicked)
         a_lay.addWidget(self.table)
+        bar = QHBoxLayout()
+        for label, action in (("重新检查", self.recheckRequested.emit), ("忽略所选提示", self.ignore_current),
+                              ("显示已忽略提示", self.restore_ignored)):
+            btn = QPushButton(label)
+            btn.clicked.connect(action)
+            bar.addWidget(btn)
+        bar.addStretch()
+        a_lay.addLayout(bar)
 
         self.log_page = QWidget()
         self.log_page.setObjectName("TransparentContainer")
@@ -89,8 +101,25 @@ class AnomalyAndLogPanel(QWidget):
             self.tabs.addTab(self.log_page, "运行日志")
             lay.addWidget(self.tabs)
 
-    def set_anomalies(self, anomalies: list[AnomalyItem]) -> None:
-        self._anomalies = list(anomalies)
+    def _key(self, a):
+        return self._context, a.anomaly_type.value, a.start_ms, a.end_ms, a.message
+
+    def ignore_current(self):
+        i = self.table.currentRow()
+        if 0 <= i < len(self._anomalies) and self._anomalies[i].severity != AnomalySeverity.ERROR:
+            self._ignored.add(self._key(self._anomalies[i]))
+            self.set_anomalies(self._all_items)
+
+    def restore_ignored(self):
+        self._ignored = {key for key in self._ignored if key[0] != self._context}
+        self.set_anomalies(self._all_items)
+
+    def set_anomalies(self, anomalies: list[AnomalyItem], *, context=None) -> None:
+        if context is not None:
+            self._context = context
+        self._all_items = list(anomalies)
+        anomalies = [a for a in self._all_items if self._key(a) not in self._ignored]
+        self._anomalies = anomalies
         if self.tabs is not None:
             self.tabs.setTabText(0, f"异常区间检查 ({len(anomalies)})")
         self.anomaliesCountChanged.emit(len(anomalies))

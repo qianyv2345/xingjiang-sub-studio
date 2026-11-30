@@ -55,6 +55,10 @@ class AnomalyType(str, Enum):
     SILENT_REGION = "silent_region"
     TEXT_MISMATCH = "text_mismatch"
     AUDIO_CLIPPING = "audio_clipping"
+    APPROVED_SPELLING = "approved_spelling"
+    AUDIO_LOW = "audio_low"
+    AUDIO_TRANSIENT = "audio_transient"
+    UNCOVERED_SPEECH = "uncovered_speech"
     HIGH_BGM_RISK = "high_bgm_risk"
     OVER_COMPRESSED_RISK = "over_compressed_risk"
     AV_OFFSET_WARNING = "av_offset_warning"
@@ -63,6 +67,7 @@ class AnomalyType(str, Enum):
     SCRIPT_DUPLICATE_LINE = "script_duplicate_line"
     LAYOUT_WARNING = "layout_warning"
     SYNC_CHECK_WARNING = "sync_check_warning"
+    DELIVERY_ISSUE = "delivery_issue"
 
 
 @dataclass
@@ -112,6 +117,9 @@ class MediaInfo:
     selected_audio_index: int = 0
     av_offset_ms: float = 0.0
     warnings: list[str] = field(default_factory=list)
+    frame_rate_mode: str = "unknown"
+    video_time_base: str = ""
+    video_frame_count: int | None = None
 
     @property
     def selected_track(self) -> AudioTrackInfo | None:
@@ -365,6 +373,18 @@ class ManualGainPoint:
 
 
 @dataclass
+class GainRange:
+    start_ms: int
+    end_ms: int
+    gain_db: float
+    fade_ms: int = 12
+
+    def __post_init__(self):
+        if not (0 <= self.start_ms < self.end_ms and -36 <= self.gain_db <= 24 and 1 <= self.fade_ms <= 500):
+            raise ValueError("增益范围或边界平滑值无效")
+
+
+@dataclass
 class AudioLevelingConfig:
     """Parameters controlling intelligent vocal loudness leveling."""
 
@@ -381,6 +401,10 @@ class AudioLevelingConfig:
     highpass_hz: float = 75.0
     use_subtitle_windows: bool = True
     manual_points: list[ManualGainPoint] = field(default_factory=list)
+    gain_ranges: list[GainRange] = field(default_factory=list)
+    output_gain_db: float = 0.0
+    denoise: bool = False
+    voice_presence: bool = False
 
     @classmethod
     def from_mode(cls, mode: Literal["light", "standard", "strong"]) -> AudioLevelingConfig:
@@ -423,6 +447,7 @@ class AudioLevelingConfig:
         pts = [ManualGainPoint(**p) if isinstance(p, dict) else p for p in pts_raw]
         valid = {f.name for f in cls.__dataclass_fields__.values()}
         filtered = {k: v for k, v in data.items() if k in valid and k != "manual_points"}
+        filtered["gain_ranges"] = [GainRange(**r) if isinstance(r, dict) else r for r in data.get("gain_ranges", [])]
         filtered["manual_points"] = pts
         return cls(**filtered)
 
@@ -483,6 +508,10 @@ class AlignmentConfig:
     asr_model: Literal["auto", "qwen3_asr_0.6b", "qwen3_asr_1.7b", "funasr_asr"] = "auto"
     language: Literal["auto", "zh", "en"] = "auto"
     device: Literal["auto", "cuda", "cpu"] = "auto"
+    min_script_match_confidence: float = 0.54
+    resource_mode: Literal["low", "balanced", "precision"] = "balanced"
+    protected_terms: list[str] = field(default_factory=list)
+    asr_corrections: dict[str, str] = field(default_factory=dict)
     low_confidence_threshold: float = 0.55
     detect_global_offset: bool = True
     nlp_backend: Literal["auto", "jieba", "hanlp"] = "jieba"
@@ -503,6 +532,7 @@ class ExportConfig:
     output_dir: str = ""
     export_wav: bool = True
     export_srt: bool = True
+    resolve_frame_rate: str = ""
     export_report_json: bool = True
     export_muxed_mp4: bool = False
     wav_bit_depth: Literal[16, 24] = 24
@@ -532,6 +562,8 @@ class EpisodeTask:
     audio_config_override: AudioLevelingConfig | None = None
     status: Literal["pending", "running", "done", "error", "cancelled"] = "pending"
     progress: float = 0.0
+    gain_ranges: list[GainRange] = field(default_factory=list)
+    local_manual_points: list[ManualGainPoint] | None = None
     status_message: str = "等待处理"
     error_message: str = ""
     stage_status: dict[str, str] = field(default_factory=dict)
@@ -566,6 +598,15 @@ class ProjectConfig:
     export_config: ExportConfig = field(default_factory=ExportConfig)
     batch_use_unified_template: bool = True
     last_output_dir: str = ""
+    master_script_source: str = ""
+    master_script_saved_path: str = ""
+    master_script_library: list[dict[str, str]] = field(default_factory=list)
+    excluded_script_voices: list[str] = field(default_factory=list)
+    script_extract_lang: str = "auto"
+    extracted_scripts_dir: str = ""
+    workspace_dir: str = ""
+    resolve_project_name: str = ""
+    resolve_project_id: str = ""
 
     def __post_init__(self) -> None:
         if "zh" not in self.active_templates_by_lang:
@@ -607,6 +648,15 @@ class ProjectConfig:
             "export_config": asdict(self.export_config),
             "batch_use_unified_template": self.batch_use_unified_template,
             "last_output_dir": self.last_output_dir,
+            "master_script_source": self.master_script_source,
+            "master_script_saved_path": self.master_script_saved_path,
+            "master_script_library": self.master_script_library,
+            "script_extract_lang": self.script_extract_lang,
+            "excluded_script_voices": self.excluded_script_voices,
+            "extracted_scripts_dir": self.extracted_scripts_dir,
+            "workspace_dir": self.workspace_dir,
+            "resolve_project_name": self.resolve_project_name,
+            "resolve_project_id": self.resolve_project_id,
         }
 
     @classmethod
@@ -635,6 +685,15 @@ class ProjectConfig:
             else ExportConfig(),
             batch_use_unified_template=data.get("batch_use_unified_template", True),
             last_output_dir=data.get("last_output_dir", ""),
+            master_script_source=data.get("master_script_source", ""),
+            master_script_saved_path=data.get("master_script_saved_path", ""),
+            master_script_library=list(data.get("master_script_library", [])),
+            excluded_script_voices=list(data.get("excluded_script_voices", [])),
+            script_extract_lang=data.get("script_extract_lang", "auto"),
+            extracted_scripts_dir=data.get("extracted_scripts_dir", ""),
+            workspace_dir=data.get("workspace_dir", ""),
+            resolve_project_name=data.get("resolve_project_name", ""),
+            resolve_project_id=data.get("resolve_project_id", ""),
         )
 
 
@@ -666,6 +725,7 @@ class PipelineResult:
     asr_model_used: str = ""
     asr_segments: list[dict[str, Any]] = field(default_factory=list)
     script_match_report: dict[str, Any] = field(default_factory=dict)
+    delivery_qc: dict[str, Any] = field(default_factory=dict)
     sync_verified: bool = True
     sync_diff_ms: float = 0.0
     cache_hits: list[str] = field(default_factory=list)

@@ -45,6 +45,10 @@ def configure_runtime_environment() -> None:
 def main() -> int:
     configure_runtime_environment()
 
+    if len(sys.argv) > 1 and sys.argv[1] == "--jobs":
+        from drama_studio.bridge.jobs import main as jobs_main
+        return jobs_main(sys.argv[2:])
+
     smoke_test = "--smoke-test" in sys.argv
     smoke_e2e = "--smoke-e2e" in sys.argv
     smoke_tmp_dir = None
@@ -73,11 +77,17 @@ def main() -> int:
             app.setWindowIcon(QIcon(str(ic)))
             break
 
-    win = MainWindow(store)
+    win = MainWindow(store, enable_bridge=not (smoke_test or smoke_e2e))
+    if not (smoke_test or smoke_e2e):
+        win.release_checker.start()
     if smoke_test or smoke_e2e:
         # Verify frozen binary dependencies (FFmpeg, ffprobe, Silero VAD, jieba, Qt widgets)
         ff, fp = find_ffmpeg_binaries()
         assert ff.is_file() and fp.is_file(), "FFmpeg/ffprobe missing in bundle"
+        from pypdf import PdfReader
+        from pypinyin import lazy_pinyin
+        from PySide6.QtMultimediaWidgets import QVideoWidget
+        assert PdfReader and QVideoWidget and lazy_pinyin("声幕") == ["sheng", "mu"]
         from drama_studio.audio.vad import get_vad_session
         get_vad_session()
         from drama_studio.nlp.segmenter import tokenize_with_pos
@@ -138,6 +148,18 @@ def main() -> int:
         return 0
 
     win.show()
+    if "--handoff-file" in sys.argv:
+        try:
+            idx = sys.argv.index("--handoff-file")
+            handoff_p = Path(sys.argv[idx + 1])
+            if handoff_p.is_file():
+                import json
+                from PySide6.QtCore import QTimer
+
+                payload = json.loads(handoff_p.read_text(encoding="utf-8"))
+                QTimer.singleShot(250, lambda p=payload, window=win: window._on_xiaolu_handoff(p))
+        except Exception:
+            pass
     rc = app.exec()
     win.audio_panel.release_sources()
     del win

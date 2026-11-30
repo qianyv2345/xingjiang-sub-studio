@@ -352,9 +352,17 @@ class AudioPanel(QWidget):
         self.spin_hp.setRange(20, 150)
         self.spin_hp.setSuffix(" Hz")
 
+        self.spin_global_gain = QDoubleSpinBox()
+        self.spin_global_gain.setRange(-24, 12)
+        self.spin_global_gain.setSuffix(" dB")
+        self.chk_denoise = QCheckBox("轻度底噪衰减")
+        self.chk_presence = QCheckBox("人声清晰度增强")
+        for box in (self.chk_denoise, self.chk_presence):
+            box.toggled.connect(self._on_param_edited)
         self.chk_sub_win = QCheckBox("结合字幕时间窗保护轻声气口")
 
         for w in (
+            self.spin_global_gain,
             self.spin_target_lufs,
             self.spin_peak_ceil,
             self.spin_max_boost,
@@ -382,6 +390,10 @@ class AudioPanel(QWidget):
         adv_grid.addWidget(QLabel("高通滤波:"), 1, 4)
         adv_grid.addWidget(self.spin_hp, 1, 5)
         adv_grid.addWidget(self.chk_sub_win, 1, 6, 1, 2)
+        adv_grid.addWidget(QLabel("整体增益"), 2, 0)
+        adv_grid.addWidget(self.spin_global_gain, 2, 1)
+        adv_grid.addWidget(self.chk_denoise, 2, 2, 1, 2)
+        adv_grid.addWidget(self.chk_presence, 2, 4, 1, 2)
         top_card.body().addWidget(self.adv_widget)
 
         lay.addWidget(top_card)
@@ -446,6 +458,9 @@ class AudioPanel(QWidget):
         self.btn_std.setChecked(cfg.mode == "standard")
         self.btn_strong.setChecked(cfg.mode == "strong")
 
+        self.spin_global_gain.setValue(cfg.output_gain_db)
+        self.chk_denoise.setChecked(cfg.denoise)
+        self.chk_presence.setChecked(cfg.voice_presence)
         self.spin_target_lufs.setValue(cfg.target_lufs)
         self.spin_peak_ceil.setValue(cfg.true_peak_ceiling_dbtp)
         self.spin_max_boost.setValue(cfg.max_boost_db)
@@ -466,6 +481,9 @@ class AudioPanel(QWidget):
     def _on_param_edited(self) -> None:
         if self._loading:
             return
+        self._cfg.output_gain_db = self.spin_global_gain.value()
+        self._cfg.denoise = self.chk_denoise.isChecked()
+        self._cfg.voice_presence = self.chk_presence.isChecked()
         self._cfg.target_lufs = self.spin_target_lufs.value()
         self._cfg.true_peak_ceiling_dbtp = self.spin_peak_ceil.value()
         self._cfg.max_boost_db = self.spin_max_boost.value()

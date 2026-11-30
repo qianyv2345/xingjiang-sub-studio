@@ -18,6 +18,7 @@ _REQUIRED_DATA_MODULES = (
     "silero_vad",
     "jieba",
     "jieba_pyfast",
+    "pypinyin",
 )
 _OPTIONAL_DATA_MODULES = (
     "librosa",
@@ -36,6 +37,11 @@ _OPTIONAL_SUBMODULES = (
     "huggingface_hub",
 )
 _REQUIRED_METADATA_DISTS = (
+    "pypdf",
+    "pypinyin",
+    "filelock",
+    "packaging",
+    "psutil",
     "torch",
     "torchaudio",
     "numpy",
@@ -383,6 +389,23 @@ def _run_cached_incremental_relink(root: Path) -> int:
     return 0
 
 
+def copy_package_documents(root: Path, output: Path) -> None:
+    """Ship the user guide, its local links and redistribution notices in portable builds."""
+    relative_paths = (
+        "README.md", "LICENSE", "THIRD_PARTY_LICENSES.md", "assets/app_icon.png",
+        "vendor/ffmpeg/LICENSE.txt",
+
+
+        "docs/INTEGRATION_PROTOCOL.md",
+    )
+    for relative in relative_paths:
+        source = root / relative
+        if source.is_file():
+            target = output / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build XingJiangSubStudio standalone Windows package.")
     parser.add_argument(
@@ -444,10 +467,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # Copy documentation and license notices into dist/XingJiangSubStudio
     out_app_dir = dist_dir / "XingJiangSubStudio"
-    for doc in ("README.md", "LICENSE", "THIRD_PARTY_LICENSES.md"):
-        doc_p = root / doc
-        if doc_p.is_file():
-            shutil.copy2(doc_p, out_app_dir / doc)
+    copy_package_documents(root, out_app_dir)
 
     print("Build succeeded ->", out_app_dir / "XingJiangSubStudio.exe")
     return 0

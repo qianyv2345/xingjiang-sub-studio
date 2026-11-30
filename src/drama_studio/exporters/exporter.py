@@ -6,13 +6,17 @@ from dataclasses import asdict
 import hashlib
 import json
 from pathlib import Path
+from drama_studio.qc import verify_delivery
+from drama_studio.storage import atomic_replace_file, write_json
 import re
 import shutil
+from tempfile import TemporaryDirectory, gettempdir
+from filelock import FileLock
 from typing import Callable
 
 from drama_studio.media.ffmpeg_wrapper import mux_audio_with_video
 from drama_studio.models import ExportConfig, PipelineResult
-from drama_studio.nlp.srt_io import save_srt
+from drama_studio.nlp.srt_io import frame_aligned_cues, save_srt
 
 
 def build_report_payload(result: PipelineResult) -> dict:
@@ -35,6 +39,10 @@ def build_report_payload(result: PipelineResult) -> dict:
             "width": result.media_info.width,
             "height": result.media_info.height,
             "fps": result.media_info.fps,
+            "frame_rate_fraction": result.media_info.fps_str,
+            "frame_rate_sample": result.media_info.frame_rate_mode,
+            "video_time_base": result.media_info.video_time_base,
+            "subtitle_time_base": "milliseconds_from_first_video_frame",
             "aspect_ratio": result.media_info.aspect_ratio,
             "orientation": result.media_info.orientation.value,
             "duration_ms": result.media_info.duration_ms,
@@ -161,6 +169,14 @@ def export_episode_outputs(
     out_dir = Path(export_cfg.output_dir) if export_cfg.output_dir else (src_video.parent / "智能修正输出")
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    lock_root = Path(gettempdir()) / "xingjiang-export-locks"
+    lock_root.mkdir(exist_ok=True)
+    key = hashlib.sha256(str(out_dir.resolve()).casefold().encode("utf8")).hexdigest()
+    with FileLock(str(lock_root / (key + ".lock"))), TemporaryDirectory(dir=out_dir, prefix=".export-") as staging:
+        return _write_outputs(result, export_cfg, src_video, out_dir, Path(staging), progress_cb)
+
+
+def _write_outputs(result, export_cfg, src_video, out_dir, stage, progress_cb):
     base_prefix = _sanitize_filename_token(result.episode_label or src_video.stem, max_len=80) or "episode"
     has_audio = bool(result.processed_wav_path and Path(result.processed_wav_path).is_file())
     has_cues = bool(result.processed_cues)
@@ -168,9 +184,9 @@ def export_episode_outputs(
     exported: dict[str, str] = {}
 
     def _safe_target(target: Path) -> Path:
-        if target.resolve() == src_video.resolve():
-            return out_dir / f"{prefix}_输出{target.suffix}"
-        return target
+        if (out_dir / target.name).resolve() == src_video.resolve():
+            return stage / f"{prefix}_输出{target.suffix}"
+        return stage / target.name
 
     if export_cfg.export_wav and has_audio:
         wav_target = _safe_target(out_dir / f"{prefix}_修正音频.wav")
@@ -184,23 +200,16 @@ def export_episode_outputs(
     if export_cfg.export_srt:
         if has_cues:
             srt_target = _safe_target(out_dir / f"{prefix}_修正字幕.srt")
-            save_srt(result.processed_cues, srt_target, enforce_resolve_safe=True)
+            if export_cfg.resolve_frame_rate:
+                prepared = frame_aligned_cues(result.processed_cues, export_cfg.resolve_frame_rate)
+                save_srt(prepared, srt_target, enforce_resolve_safe=False)
+            else:
+                save_srt(result.processed_cues, srt_target, enforce_resolve_safe=True)
             exported["srt"] = str(srt_target)
             if progress_cb:
                 progress_cb(f"已导出修正字幕 (DaVinci Resolve UTF-8无BOM/LF): {srt_target.name}")
         elif progress_cb:
             progress_cb("当前无字幕条目，跳过 SRT 导出。")
-
-    if export_cfg.export_report_json:
-        rep_target = _safe_target(out_dir / f"{prefix}_修正报告.json")
-        payload = build_report_payload(result)
-        rep_target.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        exported["report"] = str(rep_target)
-        if progress_cb:
-            progress_cb(f"已导出修正报告: {rep_target.name}")
 
     if export_cfg.export_muxed_mp4 and has_audio:
         mp4_target = _safe_target(out_dir / f"{prefix}_音画合成.mp4")
@@ -213,5 +222,32 @@ def export_episode_outputs(
         )
         exported["mp4"] = str(mp4_target)
 
-    result.exported_files = exported
-    return exported
+    result.delivery_qc = verify_delivery(result, exported, export_cfg)
+    if export_cfg.export_report_json:
+        rep_target = _safe_target(out_dir / f"{prefix}_修正报告.json")
+        payload = build_report_payload(result)
+        payload["delivery_qc"] = result.delivery_qc
+        write_json(rep_target, payload)
+        exported["report"] = str(rep_target)
+    preserve_existing = result.delivery_qc.get("status") == "blocked"
+    previous_report = out_dir / f"{prefix}_修正报告.json"
+    if preserve_existing and previous_report.is_file():
+        try:
+            previous = json.loads(previous_report.read_text(encoding="utf8"))
+            preserve_existing = previous.get("delivery_qc", {}).get("status") != "blocked"
+        except (OSError, ValueError):
+            pass
+    published = {}
+    for kind, name in exported.items():
+        staged_path = Path(name)
+        destination = out_dir / staged_path.name
+        if preserve_existing and destination.exists():
+            # Preserve an existing good export even under a user-selected overwrite policy.
+            suffix = 1
+            while (out_dir / f"{staged_path.stem}_待复核{suffix}{staged_path.suffix}").exists():
+                suffix += 1
+            destination = out_dir / f"{staged_path.stem}_待复核{suffix}{staged_path.suffix}"
+        atomic_replace_file(staged_path, destination)
+        published[kind] = str(destination)
+    result.exported_files = published
+    return published
