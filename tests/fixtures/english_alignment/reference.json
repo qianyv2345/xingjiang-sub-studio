@@ -1,0 +1,44 @@
+[
+  {
+    "id": "u1",
+    "text": "Close the window.",
+    "start_ms": 510,
+    "end_ms": 1403
+  },
+  {
+    "id": "u2",
+    "text": "Maya, where did you leave the envelope?",
+    "start_ms": 2273,
+    "end_ms": 4329
+  },
+  {
+    "id": "u3",
+    "text": "I didn't say Tuesday.",
+    "start_ms": 4909,
+    "end_ms": 6244
+  },
+  {
+    "id": "u4",
+    "text": "No.",
+    "start_ms": 7154,
+    "end_ms": 7461
+  },
+  {
+    "id": "u5",
+    "text": "Take a breath and try again.",
+    "start_ms": 7911,
+    "end_ms": 9047
+  },
+  {
+    "id": "u6",
+    "text": "The next train leaves at seven.",
+    "start_ms": 9937,
+    "end_ms": 11739
+  },
+  {
+    "id": "u7",
+    "text": "Wait for me outside.",
+    "start_ms": 12419,
+    "end_ms": 13406
+  }
+]

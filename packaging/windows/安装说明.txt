@@ -1,4 +1,4 @@
-星酱声幕 v1.1.1：Windows x64 轻量安装包
+星酱声幕 v1.1.2：Windows x64 轻量安装包
 
 请完整解压到新的可写目录，不要覆盖旧版。需要 64 位 Python 3.12 和 Windows Python Launcher（py）。首次双击 Install.cmd，在本目录创建独立环境，并联网安装依赖；成功后双击 Start.cmd 启动。安装依赖可能需要较多磁盘空间。
 

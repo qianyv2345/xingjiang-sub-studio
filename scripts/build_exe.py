@@ -393,9 +393,9 @@ def copy_package_documents(root: Path, output: Path) -> None:
     """Ship the user guide, its local links and redistribution notices in portable builds."""
     relative_paths = (
         "README.md", "LICENSE", "THIRD_PARTY_LICENSES.md", "assets/app_icon.png",
-        "vendor/ffmpeg/LICENSE.txt",
-
-
+        "vendor/ffmpeg/LICENSE.txt", "docs/开源方案调研与技术选型.md",
+        "docs/PROJECT_AUDIT.md", "docs/DEVELOPMENT_PROGRESS.md",
+        "docs/SCRIPT_PARSER_RESEARCH.md", "docs/BENCHMARK_RESULTS.md",
         "docs/INTEGRATION_PROTOCOL.md",
     )
     for relative in relative_paths:

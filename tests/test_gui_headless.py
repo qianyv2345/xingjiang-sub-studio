@@ -32,6 +32,49 @@ def _cleanup_window(win: MainWindow, app: QApplication) -> None:
     app.processEvents()
 
 
+def test_batch_uses_origin_project_output_and_never_returns_as_switched_project(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from drama_studio.bridge.xiaolu_bridge import resolve_output_directory
+    from drama_studio.gui import workers
+    from drama_studio.models import AlignmentConfig, AudioLevelingConfig, EpisodeTask, ExportConfig, SubtitleTemplate
+
+    app = _app()
+    store = ConfigStore(base_dir=tmp_path / "cfg")
+    original, _ = store.get_or_create_project_by_name("同名", resolve_id="original")
+    win = MainWindow(store=store, enable_bridge=False)
+    export_targets = []
+
+    def pipeline_stub(**kwargs):
+        export_targets.append(Path(kwargs["export_cfg"].output_dir))
+        return SimpleNamespace(detected_language="zh", cache_hits=[])
+
+    monkeypatch.setattr(workers, "process_single_episode", pipeline_stub)
+    returned = []
+    monkeypatch.setattr(win, "_maybe_push_outputs_to_xiaolu", lambda ids: returned.append(ids))
+    try:
+        video = tmp_path / "rough" / "53.mp4"
+        task = EpisodeTask("ep53", "第53集", str(video))
+        worker = workers.ProcessingWorker(
+            [(task, SubtitleTemplate.preset_portrait_9_16(), AudioLevelingConfig())],
+            AlignmentConfig(), ExportConfig(), tmp_path, tmp_path, resolve_project_id=original.resolve_project_id,
+        )
+        win._run_project_id = original.project_id
+        win._run_resolve_id = original.resolve_project_id
+        win._run_completed_task_ids = [task.task_id]
+        win._on_all_finished(False)
+        assert returned == [[task.task_id]]
+
+        store.get_or_create_project_by_name("同名", resolve_id="next")
+        win._load_active_project_to_ui()
+        worker.run()
+        win._on_all_finished(False)
+        assert export_targets == [resolve_output_directory(video.parent / "智能修正输出", "original")]
+        assert returned == [[task.task_id]]
+    finally:
+        _cleanup_window(win, app)
+
+
 def test_template_slider_1l_2l_and_persistence(tmp_path: Path) -> None:
     app = _app()
     store = ConfigStore(base_dir=tmp_path / "cfg")
@@ -494,11 +537,12 @@ def test_mainwindow_nonblocking_progress_relayout_and_scrubber(tmp_path: Path) -
     win.audio_panel.set_audio_sources(str(wav_in), str(wav_out), None)
     assert win.audio_panel.player.source().isValid()
     released_before_start: list[bool] = []
+    player = win.audio_panel.player
     with patch.object(
         ProcessingWorker,
         "start",
         side_effect=lambda *_args, **_kwargs: released_before_start.append(
-            not win.audio_panel.player.source().isValid()
+            not player.source().isValid()
         ),
     ):
         win._start_processing(stage_action="full", force_recompute=True)

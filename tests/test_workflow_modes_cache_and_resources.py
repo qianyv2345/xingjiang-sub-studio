@@ -426,7 +426,10 @@ def test_stage_actions_and_script_replacement_reuse_asr_cache(tmp_path: Path) ->
         assert asr_calls["count"] == 1
         assert "asr" in r3.cache_hits
         assert "script_match" not in r3.cache_hits
-        assert any("绝对不求你" in c.raw_text for c in r3.processed_cues)
+        # The replacement script inserted 对. Preserve the recorded words and expose the disagreement.
+        assert any("绝不求你" in c.raw_text for c in r3.processed_cues)
+        assert not any("绝对不求你" in c.raw_text for c in r3.processed_cues)
+        assert any("绝对不求你" in row["script_text"] for row in r3.script_match_report["wording_conflicts"])
 
         # 4. Run align_only with force_recompute=True -> reuses asr + script_match, recomputes forced_align & exports
         r4 = process_single_episode(

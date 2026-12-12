@@ -411,3 +411,60 @@ def test_non_invading_padding_preserves_continuous_word_boundaries() -> None:
     assert (m1[0].start_ms, m1[0].end_ms) == (1000, 2000)
     assert (m2[0].start_ms, m2[0].end_ms) == (1000, 2000)
 
+
+def test_vad_silence_pause_prevents_bridging_across_audible_gaps() -> None:
+    """Separate VAD islands or >bridge_max_gap_ms raw gaps must stay separated instead of gluing across silence."""
+    from drama_studio.align.engine import _apply_padding_and_merge, relayout_cues_with_template
+
+    dummy_audio = np.zeros(8000 * 16, dtype=np.float32)
+    tpl = SubtitleTemplate.preset_portrait_9_16()
+
+    # Case 1: Same-turn comma pair separated by genuine Silero VAD silence gap (24016..24816 vs 25072..26192)
+    c1 = SubtitleCue(
+        index=1,
+        start_ms=24016,
+        end_ms=24650,
+        raw_text="不必多礼，",
+        display_text="不必多礼",
+        char_timings=_make_char_timings_for_text("不必多礼", start_ms=24020, step_ms=155),
+        turn_id=0,
+    )
+    c2 = SubtitleCue(
+        index=2,
+        start_ms=25100,
+        end_ms=25950,
+        raw_text="今夜你受惊了。",
+        display_text="今夜你受惊了",
+        char_timings=_make_char_timings_for_text("今夜你受惊了", start_ms=25100, step_ms=140),
+        turn_id=0,
+    )
+    vad = [(24016, 24816), (25072, 26192)]
+    out_vad, _, ok = relayout_cues_with_template([c1, c2], tpl, duration_ms=30000, vad_spans=vad, audio_16k=dummy_audio, video_fps=24.0)
+    assert ok is True
+    assert out_vad[1].start_ms - out_vad[0].end_ms >= 150
+
+    # Case 2: Raw speech gap (620ms) > bridge_max_gap_ms (550ms) inside a merged VAD span must NOT
+    # be shrunk by 250ms padding down to 370ms and then re-bridged into a 1ms seam!
+    tpl_wide = SubtitleTemplate.preset_portrait_9_16()
+    raw_cues = [
+        SubtitleCue(
+            index=1,
+            start_ms=1000,
+            end_ms=1400,
+            raw_text="阿恒，",
+            display_text="阿恒",
+            char_timings=_make_char_timings_for_text("阿恒", start_ms=1000, step_ms=200),
+            turn_id=0,
+        ),
+        SubtitleCue(
+            index=2,
+            start_ms=2020,
+            end_ms=2900,
+            raw_text="本殿知道你",
+            display_text="本殿知道你",
+            char_timings=_make_char_timings_for_text("本殿知道你", start_ms=2020, step_ms=170),
+            turn_id=0,
+        ),
+    ]
+    spaced = _apply_padding_and_merge(raw_cues, tpl_wide, duration_ms=5000, video_fps=24.0, vad_spans=[(900, 3100)])
+    assert spaced[1].start_ms - spaced[0].end_ms >= 350

@@ -21,3 +21,6 @@ vendor/ffmpeg/bin/*.exe
 .DS_Store
 Thumbs.db
 智能修正输出/
+
+# Local, source-checked production references and QA outputs
+.local-validation/

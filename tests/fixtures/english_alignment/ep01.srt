@@ -1,0 +1,27 @@
+1
+00:00:00,610 --> 00:00:01,503
+Close the window.
+
+2
+00:00:02,373 --> 00:00:04,429
+Maya, where did you leave the envelope?
+
+3
+00:00:05,009 --> 00:00:06,344
+I didn't say Tuesday.
+
+4
+00:00:07,254 --> 00:00:07,561
+No.
+
+5
+00:00:08,011 --> 00:00:09,147
+Take a breath and try again.
+
+6
+00:00:10,037 --> 00:00:11,839
+The next train leaves at seven.
+
+7
+00:00:12,519 --> 00:00:13,506
+Wait for me outside.

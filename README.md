@@ -1,13 +1,15 @@
 <div align="center">
   <img src="assets/app_icon.png" alt="星酱声幕 Logo" width="112" />
   <h1>星酱声幕 · XingJiangSubStudio</h1>
-  <p><strong>v1.1.1</strong> · AI 短剧智能音频与字幕修正助手</p>
+  <p><strong>v1.1.2</strong> · AI 短剧智能音频与字幕修正助手</p>
   <p>专为 <strong>Windows 11 + DaVinci Resolve Studio 20 + 剪映</strong> AI 短剧后期工作流设计的本地离线桌面工具（支持 NVIDIA CUDA GPU 加速与 CPU 自动回退）</p>
 </div>
 
 ---
 
 ## 一、核心能力与亮点
+
+本地 v1.1.0 字幕联调候选可由妙妙工具箱 v6.6.8 在「达芬奇 → 星酱联动 → 本集字幕任务」启动。在工具箱中选择 `dist/星酱声幕_v1.1.0_字幕联调候选/XingJiangSubStudio.exe`，保留同目录的 `_internal`。星酱读取本集粗剪的实际帧数、识别对白，将逐帧对齐的 SRT 交回绑定的 Resolve 素材箱。用户在目标字幕轨放置后，由工具箱核对文字和起止帧。[逐集回传协议与操作](docs/INTEGRATION_PROTOCOL.md#resolve-粗剪绑定与字幕回传)
 
 1. **三种灵活工作流模式（支持视频 / 剧本台词文稿 / SRT 多集自动配对）**：
    - **文稿匹配（剧本匹配模式）**：拖入粗剪视频（`.mp4 / .mov / .mkv`）与台词文稿（`.txt / .md`），通过语音识别与本地序列匹配自动对齐时间轴、绑定说话人轮次，并稳健应对删减词、顺位调整与重复台词；
@@ -55,7 +57,7 @@
 - 处理完成后可在波形图上 **A · 原片 / B · 均衡后** 实时对比试听、拖拽人工增益节点或微调字幕边界，确认无误后通过 **异常检查** 复核低置信度区间。
 
 ### 第五步：导回 DaVinci Resolve Studio 20
-1. 输出目录默认位于原视频旁 `智能修正输出/`（也可指定自定义导出目录）。
+1. 输出目录默认位于原视频旁 `智能修正输出/`（也可指定自定义导出目录）。与 Resolve 绑定的项目会写到按项目 ID 区分的 `resolve-…` 子目录；旧版混合目录不会被工具箱自动扫入，需重新导出或核对后手动导入。
 2. 将 `*_修正音频.wav` 放在新音轨 `00:00:00:00` 并静音原音轨，将 `*_修正字幕.srt` 拖入字幕轨即可（已严格保证时间线严格递增、无重叠且与首帧同步）。
 
 ---
@@ -123,3 +125,11 @@
 - **响度计量与音频信号处理**：[pyloudnorm](https://github.com/csteinmetz1/pyloudnorm)、[NumPy](https://numpy.org/)、[SciPy](https://scipy.org/)、[python-soundfile](https://github.com/bastibe/python-soundfile)
 - **字幕解析与中文分词**：[pysubs2](https://github.com/tkarabela/pysubs2)、[jieba](https://github.com/fxsjy/jieba)
 - **模型下载与打包分发**：[ModelScope](https://modelscope.cn/)、[Hugging Face Hub](https://github.com/huggingface/huggingface_hub)、[PyInstaller](https://pyinstaller.org/)
+
+## 本地工作站验证版
+
+导入粗剪后，可在“全剧剧本/拆集”中查看原文、对白和待检查片段。选中集数后进入原文对照，可按场景或角色过滤，修改、补入或排除片段。多份主剧本按集匹配，有同集冲突时可手动绑定。引擎设置中可选低资源、均衡或高精度模式，并调整文稿匹配阈值和专有词。无剧本文稿时，可在引擎设置中编辑项目纠错词表，例如将识别中已核实的人名错字改回指定写法。原识别与改后文本都会进入报告。
+
+在处理菜单中打开视频预览和本集区间音量编辑。音频面板可对比原声与处理声。完成本集后查看质检提示、试听对应位置，再导出。如需按发音核对起点，可在字幕模板中将前后预留都设为 0，并关闭同句衔接。最短显示时间仍会影响短答的尾点。编辑完成后重新导出，异常列表会显示文件质检结果。任务中心用于跨进程排队、暂停、恢复及重试。有关本地 CLI 的请求与结果示例见 [联动协议](docs/INTEGRATION_PROTOCOL.md)。
+
+开发状态、可复跑样本和实测限制分别见 [项目审计](docs/PROJECT_AUDIT.md)、[开发记录](docs/DEVELOPMENT_PROGRESS.md) 和 [测试结果](docs/BENCHMARK_RESULTS.md)。
