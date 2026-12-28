@@ -174,6 +174,7 @@ def test_batch_three_episodes_worker(tmp_path: Path) -> None:
     """Verify multi-episode batch ProcessingWorker across MP4, MOV, and multi-track MKV."""
     import os
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QEvent
     from PySide6.QtWidgets import QApplication
     from drama_studio.gui.workers import ProcessingWorker
     from drama_studio.media.pairing import pair_media_files
@@ -211,6 +212,8 @@ def test_batch_three_episodes_worker(tmp_path: Path) -> None:
     worker.taskCompleted.connect(lambda tid, r: completed.__setitem__(tid, r))
     worker.taskFailed.connect(lambda tid, e: failed.append(f"{tid}: {e}"))
     worker.run()  # Run synchronously in test thread for deterministic assertion
+    worker.deleteLater()
+    app.sendPostedEvents(worker, QEvent.Type.DeferredDelete)
 
     assert not failed, failed
     assert len(completed) == 3

@@ -1,10 +1,11 @@
-"""Customizable subtitle template panel with aurora glassmorphism, slider, 1/2-line toggle, and live preview."""
+"""Subtitle presets, timing rules and a live segmentation inspector."""
 
 from __future__ import annotations
 
 from copy import deepcopy
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QFont, QFontMetrics
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -16,7 +17,8 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
-        QMessageBox,
+    QMenu,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -28,7 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 from drama_studio.config import ConfigStore
-from drama_studio.gui.theme import normalize_theme_mode
+from drama_studio.gui.widgets.studio_controls import button, menu_button, rule
 from drama_studio.gui.widgets.glass_card import GlassCard
 from drama_studio.gui.widgets.themed_controls import AnimatedSegmentTrack, ThemedComboBox
 from drama_studio.models import SubtitleTemplate
@@ -44,10 +46,10 @@ _DEFAULT_EN_SAMPLE = "I don't know what you're talking about, Dr. Smith!"
 
 
 class LiveSubtitlePreviewBox(GlassCard):
-    """Simulates 9:16 or 16:9 safe frame and renders real-time DP segmentation output."""
+    """Display the first subtitle at a readable size and list any further segments."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__("实时字幕排版预览", parent=parent)
+        super().__init__("断句预览", parent=parent)
         self.setMinimumWidth(120)
         self.body().setSpacing(4)
         self.layout().setContentsMargins(12, 9, 12, 9)
@@ -57,30 +59,28 @@ class LiveSubtitlePreviewBox(GlassCard):
         self.metrics_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.body().addWidget(self.metrics_lbl)
 
-        self.sample_input = QLineEdit(
-            "顾寒川，你别以为这样就能让我低头，这三千万我会一分不少还给你！"
-        )
+        self.sample_input = QLineEdit(_DEFAULT_ZH_SAMPLE)
+        self.sample_input.setClearButtonEnabled(True)
         self.sample_input.setCursorPosition(0)
         self.sample_input.setMinimumWidth(100)
         self.sample_input.setPlaceholderText("输入或联动当前台词预览断句...")
         self.body().addWidget(self.sample_input)
 
-        screen_row = QHBoxLayout()
-        screen_row.addStretch()
         self.stage_frame = QFrame()
+        self.stage_frame.setObjectName("SampleStage")
+        self.stage_frame.setMinimumHeight(68)
+        self.stage_frame.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
         stage_lay = QVBoxLayout(self.stage_frame)
-        stage_lay.setContentsMargins(8, 6, 8, 8)
-        stage_lay.addStretch()
-
+        stage_lay.setContentsMargins(10, 9, 10, 9)
         self.sub_label = QLabel("")
+        self.sub_label.setTextFormat(Qt.TextFormat.PlainText)
         self.sub_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.sub_label.setWordWrap(False)
-        stage_lay.addWidget(self.sub_label, 0, Qt.AlignmentFlag.AlignHCenter)
-        screen_row.addWidget(self.stage_frame)
-        screen_row.addStretch()
-        self.body().addLayout(screen_row)
+        self.sub_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        stage_lay.addWidget(self.sub_label)
+        self.body().addWidget(self.stage_frame)
 
         self.all_cues_lbl = QLabel("")
+        self.all_cues_lbl.setTextFormat(Qt.TextFormat.PlainText)
         self.all_cues_lbl.setObjectName("PreviewCueList")
         self.all_cues_lbl.setWordWrap(True)
         self.all_cues_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -88,40 +88,24 @@ class LiveSubtitlePreviewBox(GlassCard):
         self.set_theme("light")
 
     def set_theme(self, mode: str) -> None:
-        m = normalize_theme_mode(mode)
-        if m == "pink":
-            self.stage_frame.setStyleSheet(
-                "background: qlineargradient(x1:0, y1:0, x2:1, y2:1, "
-                "stop:0 #F9E3EE, stop:0.55 #F3D7E8, stop:1 #ECCCE4);"
-                "border: 1px solid rgba(226, 158, 192, 0.78); border-radius: 10px;"
-            )
-            self.sub_label.setStyleSheet(
-                "color: #FFFFFF; background-color: rgba(74, 38, 56, 188);"
-                "border: 1px solid rgba(255, 255, 255, 0.28); border-radius: 6px; "
-                "padding: 5px 12px; font-weight: 700; font-size: 14px;"
-            )
-        elif m == "dark":
-            self.stage_frame.setStyleSheet(
-                "background: qlineargradient(x1:0, y1:0, x2:1, y2:1, "
-                "stop:0 #141926, stop:0.55 #1B2133, stop:1 #22263C);"
-                "border: 1px solid rgba(135, 157, 245, 0.30); border-radius: 10px;"
-            )
-            self.sub_label.setStyleSheet(
-                "color: #FFFFFF; background-color: rgba(11, 14, 22, 192);"
-                "border: 1px solid rgba(255, 255, 255, 0.16); border-radius: 6px; "
-                "padding: 5px 12px; font-weight: 700; font-size: 14px;"
-            )
-        else:
-            self.stage_frame.setStyleSheet(
-                "background: qlineargradient(x1:0, y1:0, x2:1, y2:1, "
-                "stop:0 #E3ECFB, stop:0.55 #D7E4F8, stop:1 #CAD9F4);"
-                "border: 1px solid rgba(154, 178, 224, 0.72); border-radius: 10px;"
-            )
-            self.sub_label.setStyleSheet(
-                "color: #FFFFFF; background-color: rgba(38, 46, 70, 188);"
-                "border: 1px solid rgba(255, 255, 255, 0.24); border-radius: 6px; "
-                "padding: 5px 12px; font-weight: 700; font-size: 14px;"
-            )
+        self._fit_sample()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_sample()
+
+    def _fit_sample(self):
+        width = max(80, self.width() - 50)
+        font = QFont("Microsoft YaHei UI")
+        font.setWeight(QFont.Weight.DemiBold)
+        sample = self.sub_label.text().splitlines() or [""]
+        for px in range(17, 6, -1):
+            font.setPixelSize(px)
+            metrics = QFontMetrics(font)
+            if max(metrics.horizontalAdvance(line) for line in sample) <= width:
+                break
+        self.sub_label.setStyleSheet(f"color: white; font-size: {px}px; font-weight: 600;")
+        self.sub_label.setToolTip(self.sub_label.text())
 
     def update_preview(self, template: SubtitleTemplate, custom_text: str | None = None) -> None:
         if custom_text is not None and custom_text.strip():
@@ -145,10 +129,6 @@ class LiveSubtitlePreviewBox(GlassCard):
         text = self.sample_input.text().strip() or (
             _DEFAULT_EN_SAMPLE if template.language == "en" else "这件事情没有你想的那么简单"
         )
-        if template.aspect_preset == "9:16":
-            self.stage_frame.setFixedSize(108 if template.language == "en" else 102, 46)
-        else:
-            self.stage_frame.setFixedSize(236, 46)
 
         tokens = build_unit_tokens(
             text,
@@ -166,24 +146,26 @@ class LiveSubtitlePreviewBox(GlassCard):
 
         first_cue = preview_lines[0] if preview_lines else ""
         self.sub_label.setText(first_cue)
+        self._fit_sample()
 
         eff_wm = "strict" if template.language == "en" else template.width_mode
-        max_w = max((measure_text_width(p, eff_wm) for p in preview_lines), default=0.0)
+        max_w = max((measure_text_width(line, eff_wm) for p in preview_lines for line in p.splitlines()), default=0.0)
         unit_lbl = "字符" if template.language == "en" else "字"
         extra_en = ""
         if template.language == "en" and "\n" in first_cue:
             l1, l2 = first_cue.splitlines()[:2]
-            extra_en = f" · L1:{count_english_words(l1)}词/L2:{count_english_words(l2)}词"
+            extra_en = f"  ·  {count_english_words(l1)} 词 / {count_english_words(l2)} 词"
         self.metrics_lbl.setText(
-            f"智能切分 {len(preview_lines)} 条 · 首条宽 {max_w:.1f}/{template.max_chars_per_line} {unit_lbl} · "
+            f"共 {len(preview_lines)} 条  ·  最宽 {max_w:g} / {template.max_chars_per_line} {unit_lbl}  ·  "
             f"{'2行模式' if template.max_lines >= 2 else '1行模式'}{extra_en}"
         )
         numbered = "  |  ".join(f"[{i+1}] {p.replace(chr(10), ' ↵ ')}" for i, p in enumerate(preview_lines))
-        self.all_cues_lbl.setText(f"完整切分：{numbered}")
+        self.all_cues_lbl.setText(numbered)
+        self.all_cues_lbl.setVisible(len(preview_lines) > 1)
 
 
 class TemplateSettingsPanel(QWidget):
-    """Right-side glassmorphism subtitle template configurator with zero clipping."""
+    """Subtitle layout and timing pages shared by local and batch editing."""
 
     templateChanged = Signal(object)
     batchModeChanged = Signal(bool)
@@ -210,6 +192,12 @@ class TemplateSettingsPanel(QWidget):
         outer.setSpacing(6)
 
         self.tabs = QTabWidget()
+        self.tabs.setObjectName("ReviewTabs")
+        self.tabs.setDocumentMode(True)
+        self.tabs.tabBar().setExpanding(False)
+        self.btn_relayout = button("重排本集", "refresh", "按当前规则对本集重新断句",
+                                   style="Link", tone="accent", size=15)
+        self.tabs.setCornerWidget(self.btn_relayout, Qt.Corner.TopRightCorner)
         outer.addWidget(self.tabs, 1)
 
         # ---- Tab 1: Basic Presets & Core Layout Controls ----
@@ -223,58 +211,39 @@ class TemplateSettingsPanel(QWidget):
         layout.setContentsMargins(4, 6, 6, 4)
         layout.setSpacing(6)
         basic_scroll.setWidget(basic_container)
-        self.tabs.addTab(basic_scroll, "核心排版与预设")
+        self.tabs.addTab(basic_scroll, "字幕排版")
 
         # --- Card 1: Template Management ---
-        tpl_card = GlassCard("字幕模板预设管理")
+        tpl_card = GlassCard()
         tpl_card.layout().setContentsMargins(12, 9, 12, 9)
-        tpl_card.body().setSpacing(4)
+        tpl_card.body().setSpacing(10)
         row1 = QHBoxLayout()
-        row1.addWidget(QLabel("模板:"))
+        row1.addWidget(QLabel("模板"))
         self.tpl_combo = ThemedComboBox()
         self.tpl_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.tpl_combo.setMinimumContentsLength(10)
         self.tpl_combo.currentIndexChanged.connect(self._on_template_selected)
         row1.addWidget(self.tpl_combo, 1)
-        tpl_card.body().addLayout(row1)
-
-        btn_grid = QGridLayout()
-        btn_grid.setSpacing(4)
-        self.btn_save_tpl = QPushButton("保存")
-        self.btn_save_as_tpl = QPushButton("另存为")
-        self.btn_rename_tpl = QPushButton("重命名")
-        self.btn_copy_tpl = QPushButton("复制")
-        self.btn_del_tpl = QPushButton("删除")
-        self.btn_reset_default = QPushButton("恢复默认")
-        self.btn_reset_default.setToolTip("恢复系统内置模板默认参数")
-        for b in (
-            self.btn_save_tpl,
-            self.btn_save_as_tpl,
-            self.btn_rename_tpl,
-            self.btn_copy_tpl,
-            self.btn_del_tpl,
-            self.btn_reset_default,
-        ):
-            b.setMinimumWidth(0)
-            b.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        btn_grid.addWidget(self.btn_save_tpl, 0, 0)
-        btn_grid.addWidget(self.btn_save_as_tpl, 0, 1)
-        btn_grid.addWidget(self.btn_rename_tpl, 0, 2)
-        btn_grid.addWidget(self.btn_copy_tpl, 1, 0)
-        btn_grid.addWidget(self.btn_del_tpl, 1, 1)
-        btn_grid.addWidget(self.btn_reset_default, 1, 2)
-        for column, label, save in ((0, "导入模板", False), (1, "导出模板", True)):
-            button = QPushButton(label)
-            button.clicked.connect(lambda _=False, export=save: self._transfer_template(export))
-            btn_grid.addWidget(button, 2, column)
-        tpl_card.body().addLayout(btn_grid)
-
+        self.btn_save_tpl = button("保存", "", "更新当前模板。要创建副本，请在更多菜单中选择另存为", style="Slim")
         self.btn_save_tpl.clicked.connect(self._on_save_template)
-        self.btn_save_as_tpl.clicked.connect(self._on_save_as_template)
-        self.btn_rename_tpl.clicked.connect(self._on_rename_template)
-        self.btn_copy_tpl.clicked.connect(self._on_copy_template)
-        self.btn_del_tpl.clicked.connect(self._on_delete_template)
-        self.btn_reset_default.clicked.connect(self._on_reset_preset_defaults)
+        self._saved_timer = QTimer(self, singleShot=True, interval=1600)
+        self._saved_timer.timeout.connect(lambda: self.btn_save_tpl.setText("保存"))
+        self.templateChanged.connect(lambda _: self.btn_save_tpl.setText("保存"))
+        self.template_menu = menu_button("", "more", "模板管理、导入和导出")
+        menu = QMenu(self.template_menu)
+        self.btn_save_as_tpl = menu.addAction("另存为…", self._on_save_as_template)
+        self.btn_copy_tpl = menu.addAction("复制模板", self._on_copy_template)
+        self.btn_rename_tpl = menu.addAction("重命名…", self._on_rename_template)
+        self.btn_reset_default = menu.addAction("恢复默认（保存后生效）", self._on_reset_preset_defaults)
+        menu.addSeparator()
+        menu.addAction("导入模板…", lambda: self._transfer_template(False))
+        menu.addAction("导出模板…", lambda: self._transfer_template(True))
+        menu.addSeparator()
+        self.btn_del_tpl = menu.addAction("删除模板…", self._on_delete_template)
+        self.template_menu.setMenu(menu)
+        row1.addWidget(self.btn_save_tpl)
+        row1.addWidget(self.template_menu)
+        tpl_card.body().addLayout(row1)
 
         self.chk_unified_batch = QCheckBox("批量任务统一使用当前模板")
         self.chk_unified_batch.setChecked(self.store.get_active_project().batch_use_unified_template)
@@ -283,34 +252,31 @@ class TemplateSettingsPanel(QWidget):
         layout.addWidget(tpl_card)
 
         # --- Card 2: Core Layout Controls ---
-        core_card = GlassCard("核心排版参数", badge="实时预览")
+        layout.addWidget(rule())
+        core_card = GlassCard("画幅与行宽")
         core_card.layout().setContentsMargins(12, 9, 12, 9)
-        core_card.body().setSpacing(4)
+        core_card.body().setSpacing(9)
 
         # Aspect / Language Preset Segmented Track
         preset_track = AnimatedSegmentTrack()
         self.btn_preset_916 = QPushButton("竖屏 9:16")
         self.btn_preset_169 = QPushButton("横屏 16:9")
-        self.btn_preset_en = QPushButton("EN 26字")
-        for b in (self.btn_preset_916, self.btn_preset_169, self.btn_preset_en):
+        for b in (self.btn_preset_916, self.btn_preset_169):
             b.setMinimumWidth(0)
             b.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.preset_group = QButtonGroup(self)
         self.preset_group.setExclusive(True)
         self.preset_group.addButton(self.btn_preset_916, 0)
         self.preset_group.addButton(self.btn_preset_169, 1)
-        self.preset_group.addButton(self.btn_preset_en, 2)
         preset_track.add_segment(self.btn_preset_916, 1)
         preset_track.add_segment(self.btn_preset_169, 1)
-        preset_track.add_segment(self.btn_preset_en, 1)
         core_card.body().addWidget(preset_track)
         self.btn_preset_916.clicked.connect(lambda: self.apply_aspect_preset("9:16"))
         self.btn_preset_169.clicked.connect(lambda: self.apply_aspect_preset("16:9"))
-        self.btn_preset_en.clicked.connect(lambda: self.apply_aspect_preset("en"))
 
         # Language selector & Max chars per line
         chars_hdr = QHBoxLayout()
-        chars_hdr.addWidget(QLabel("语言:"))
+        chars_hdr.addWidget(QLabel("语言"))
         self.combo_tpl_lang = ThemedComboBox()
         self.combo_tpl_lang.addItem("中文 (按字/视觉宽)", "zh")
         self.combo_tpl_lang.addItem("English (严格字符)", "en")
@@ -319,7 +285,7 @@ class TemplateSettingsPanel(QWidget):
         self.combo_tpl_lang.currentIndexChanged.connect(self._on_tpl_lang_changed)
         chars_hdr.addWidget(self.combo_tpl_lang, 1)
         self.chars_live_label = QLabel("9 字")
-        self.chars_live_label.setObjectName("BigValueLabel")
+        self.chars_live_label.setObjectName("MetricsLabel")
         chars_hdr.addWidget(self.chars_live_label)
         core_card.body().addLayout(chars_hdr)
 
@@ -332,6 +298,7 @@ class TemplateSettingsPanel(QWidget):
         self.chars_spin.setSuffix(" 字")
         self.chars_spin.setMinimumWidth(88)
         self.chars_spin.setMinimumHeight(29)
+        chars_ctrl.addWidget(QLabel("每行上限"))
         chars_ctrl.addWidget(self.chars_slider, 1)
         chars_ctrl.addWidget(self.chars_spin)
         core_card.body().addLayout(chars_ctrl)
@@ -341,7 +308,7 @@ class TemplateSettingsPanel(QWidget):
 
         # Max lines per cue (1-line / 2-line Segmented Track)
         lines_row = QHBoxLayout()
-        lines_row.addWidget(QLabel("最大行数:"))
+        lines_row.addWidget(QLabel("最大行数"))
         lines_track = AnimatedSegmentTrack()
         self.btn_1line = QPushButton("1 行")
         self.btn_2line = QPushButton("2 行")
@@ -357,7 +324,7 @@ class TemplateSettingsPanel(QWidget):
         self.btn_2line.clicked.connect(lambda: self._on_lines_changed(2))
 
         layout.addWidget(core_card)
-        layout.addStretch()
+        layout.addWidget(rule())
 
         # ---- Tab 2: Advanced NLP, Bilingual Rules & Timing Constraints ----
         adv_scroll = QScrollArea()
@@ -370,9 +337,9 @@ class TemplateSettingsPanel(QWidget):
         adv_lay.setContentsMargins(4, 6, 6, 4)
         adv_lay.setSpacing(6)
         adv_scroll.setWidget(adv_container)
-        self.tabs.addTab(adv_scroll, "高级断句与时长规则")
+        self.tabs.addTab(adv_scroll, "断句与时长")
 
-        nlp_card = GlassCard("智能断句 · 标点 · 双语词数规则")
+        nlp_card = GlassCard("断句规则")
         nlp_card.layout().setContentsMargins(12, 9, 12, 9)
         nlp_card.body().setSpacing(6)
         self.chk_smart_split = QCheckBox("智能语义断句")
@@ -539,15 +506,12 @@ class TemplateSettingsPanel(QWidget):
         adv_lay.addWidget(timing_card)
         adv_lay.addStretch()
 
-        # --- Card 4: Pinned Live Subtitle Preview ---
         self.preview_box = LiveSubtitlePreviewBox()
         self.preview_box.sample_input.textChanged.connect(
             lambda: self.preview_box.update_preview(self._template)
         )
-        preview_wrap = QHBoxLayout()
-        preview_wrap.setContentsMargins(0, 0, 4, 0)
-        preview_wrap.addWidget(self.preview_box)
-        outer.addLayout(preview_wrap)
+        layout.addWidget(self.preview_box)
+        layout.addStretch()
 
     def reload_templates_combo(self, select_id: str | None = None) -> None:
         self._loading = True
@@ -568,9 +532,8 @@ class TemplateSettingsPanel(QWidget):
         self._loading = True
         self._template = deepcopy(tpl)
 
-        self.btn_preset_en.setChecked(tpl.language == "en")
-        self.btn_preset_916.setChecked(tpl.language != "en" and tpl.aspect_preset == "9:16")
-        self.btn_preset_169.setChecked(tpl.language != "en" and tpl.aspect_preset == "16:9")
+        self.btn_preset_916.setChecked(tpl.aspect_preset == "9:16")
+        self.btn_preset_169.setChecked(tpl.aspect_preset == "16:9")
 
         l_idx = self.combo_tpl_lang.findData(tpl.language)
         self.combo_tpl_lang.setCurrentIndex(max(0, l_idx))
@@ -620,32 +583,21 @@ class TemplateSettingsPanel(QWidget):
             self.templateChanged.emit(self.current_template())
 
     def apply_aspect_preset(self, aspect: str, *, keep_custom_if_modified: bool = False) -> None:
-        if aspect == "en":
-            preset = SubtitleTemplate.preset_english_default()
-        elif aspect == "9:16":
-            preset = SubtitleTemplate.preset_portrait_9_16()
-        else:
-            preset = SubtitleTemplate.preset_landscape_16_9()
         if keep_custom_if_modified and not self._template.is_builtin:
             return
-        self.set_template(preset, emit_signal=True)
+        self.set_template(self.store.builtin(self._template.language, aspect), emit_signal=True)
 
     def _on_tpl_lang_changed(self, _idx: int) -> None:
         if self._loading:
             return
         lang = self.combo_tpl_lang.currentData() or "zh"
-        if lang == "en":
-            self._template.language = "en"
-            self._template.width_mode = "strict"
-            if self._template.is_builtin and self._template.template_id in {"preset_9_16", "preset_16_9"}:
-                self.set_template(SubtitleTemplate.preset_english_default(), emit_signal=True)
-                return
+        if self._template.is_builtin:
+            tpl = self.store.builtin(lang, self._template.aspect_preset)
         else:
-            self._template.language = "zh"
-            if self._template.is_builtin and self._template.template_id.startswith("preset_en"):
-                self.set_template(SubtitleTemplate.preset_portrait_9_16(), emit_signal=True)
-                return
-        self.set_template(self._template, emit_signal=True)
+            tpl = self.current_template()
+            tpl.language = lang
+            tpl.width_mode = "strict" if lang == "en" else "visual"
+        self.set_template(tpl, emit_signal=True)
 
     def _update_template_buttons_state(self) -> None:
         is_builtin = self._template.is_builtin
@@ -763,13 +715,15 @@ class TemplateSettingsPanel(QWidget):
             self.set_template(tpl, emit_signal=True)
 
     def _on_save_template(self) -> None:
-        if self._template.is_builtin:
-            self._on_save_as_template()
+        try:
+            saved = self.store.add_or_update_template(self._template)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "模板保存失败", str(exc))
             return
-        saved = self.store.add_or_update_template(self._template)
-        self._template = deepcopy(saved)
         self.reload_templates_combo(saved.template_id)
-        QMessageBox.information(self, "模板已保存", f"自定义模板「{saved.name}」已保存。")
+        self.set_template(saved, emit_signal=True)
+        self.btn_save_tpl.setText("已保存")
+        self._saved_timer.start()
 
     def _transfer_template(self, save):
         from drama_studio.gui.presets import transfer
@@ -823,15 +777,15 @@ class TemplateSettingsPanel(QWidget):
         )
         if ans == QMessageBox.StandardButton.Yes:
             self.store.delete_template(self._template.template_id)
-            fallback = SubtitleTemplate.preset_portrait_9_16()
+            fallback = self.store.builtin(self._template.language, self._template.aspect_preset)
             self.reload_templates_combo(fallback.template_id)
             self.set_template(fallback, emit_signal=True)
 
     def _on_reset_preset_defaults(self) -> None:
-        if self.btn_preset_169.isChecked() or self._template.aspect_preset == "16:9":
-            self.apply_aspect_preset("16:9")
-        else:
-            self.apply_aspect_preset("9:16")
+        tpl = self._template
+        default = SubtitleTemplate.for_layout(tpl.language, tpl.aspect_preset)
+        self.set_template(default, emit_signal=True)
 
     def set_preview_sample_text(self, text: str) -> None:
-        self.preview_box.update_preview(self._template, custom_text=text)
+        if not self.preview_box.sample_input.hasFocus():
+            self.preview_box.update_preview(self._template, custom_text=text)

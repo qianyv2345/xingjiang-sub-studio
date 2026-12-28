@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from copy import deepcopy
 from bisect import bisect_left, bisect_right
+from math import ceil, log10
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QLineF, QPointF, QRectF, QSignalBlocker, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -18,16 +19,37 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QHBoxLayout,
-    QLabel,
-    QPushButton,
+    QFrame,
+    QSlider,
     QScrollBar,
-    QVBoxLayout,
     QWidget,
 )
 
 from drama_studio.gui.theme import get_palette
-from drama_studio.gui.widgets.glass_card import GlassCard
+from drama_studio.gui.widgets.studio_controls import button, label, rule
+from drama_studio.gui.widgets.workbench import column
 from drama_studio.models import AnomalyItem, ManualGainPoint, SubtitleCue
+
+
+def _wave_color(dark: bool):
+    return "#55D2C2" if dark else "#218F88"
+
+
+def _curve_color(dark: bool):
+    return "#F7BD69" if dark else "#CA7628"
+
+
+def _marker_color(extra: bool, dark: bool):
+    if extra:
+        return "#B8A3FF" if dark else "#7B57BF"
+    return "#F9BC60" if dark else "#D37C14"
+
+
+def _tick_interval(pps: float) -> int:
+    """Choose a 1/2/5 interval with enough space for a timestamp."""
+    ms = max(1.0, 76000 / max(pps, 1e-6))
+    unit = 10 ** int(log10(ms))
+    return next(n * unit for n in (1, 2, 5, 10) if n * unit >= ms)
 
 
 class TimelineCanvas(QWidget):
@@ -39,10 +61,22 @@ class TimelineCanvas(QWidget):
     cueSelected = Signal(int)
     cuesEdited = Signal(str, list, list)
     manualPointsEdited = Signal(str, list, list)
+    viewChanged = Signal()
+    markersChanged = Signal()
+    markerActivated = Signal(object)
+    themeChanged = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setMinimumHeight(124)
+        self.setMinimumHeight(110)
+        self.setAccessibleName("人声波形与字幕时间轴")
+        self._episode = ""
+        self.fitted = False
+        self.edit_gain = False
+        self.show_original = True
+        self.show_processed = True
+        self.show_gain = True
+        self.review_markers: list[dict] = []
         self.setMouseTracking(True)
 
         self.duration_ms: int = 0
@@ -72,6 +106,80 @@ class TimelineCanvas(QWidget):
 
     def set_theme(self, mode: str) -> None:
         self.theme_mode = mode
+        self.themeChanged.emit()
+        self.update()
+
+    def set_episode(self, task_id: str):
+        if task_id != self._episode:
+            self._episode = task_id
+            self.playhead_ms = self.view_start_ms = 0
+            self.selected_cue_idx = -1
+            self._drag_mode = ""
+            self._drag_before_cues.clear()
+            self._drag_before_pts.clear()
+            self.review_markers.clear()
+
+    def set_review(self, report: dict):
+        self.review_markers = [
+            r for r in report.get("differences", [])
+            if (r.get("needs_confirmation") and not r.get("confirmed"))
+            or r.get("action") in {"extra", "possible_extra"}
+        ] if report.get("text_policy") == "strict" else []
+        self.markersChanged.emit()
+        self.update()
+
+    def _marker_at(self, pos: QPointF):
+        band = self._wave_rect()
+        if not 0 <= band.bottom() - pos.y() <= 16:
+            return None
+        for row in self.review_markers:
+            start = self._ms_to_x(row["start_ms"])
+            end = max(start + 5, self._ms_to_x(row["end_ms"]))
+            if start - 3 <= pos.x() <= end + 3:
+                return row
+        return None
+
+    def update_duration(self, duration_ms: int):
+        self.duration_ms = max(0, duration_ms)
+        self.playhead_ms = min(self.duration_ms, self.playhead_ms)
+        self._constrain()
+        self.viewChanged.emit()
+        self.update()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._constrain()
+        self.viewChanged.emit()
+
+    def _fit_scale(self):
+        return max(0.0001, self.width() * 1000.0 / max(1, self.duration_ms))
+
+    def _constrain(self):
+        if self.fitted and self.duration_ms and self.width():
+            self.px_per_sec = self._fit_scale()
+        limit = max(0, self.duration_ms - self._visible_duration_ms())
+        self.view_start_ms = min(limit, max(0, self.view_start_ms))
+
+    def fit(self):
+        self.fitted = True
+        self._constrain()
+        self.viewChanged.emit()
+        self.update()
+
+    def zoom(self, factor: float, x: float | None = None):
+        if not self.duration_ms:
+            return
+        if x is None:
+            x = self._ms_to_x(self.playhead_ms)
+            if not 0 <= x <= self.width():
+                x = self.width() / 2
+        anchor = self._x_to_ms(x)
+        minimum = min(18.0, self._fit_scale())
+        self.px_per_sec = max(minimum, min(max(600.0, self._fit_scale() * 1.1), self.px_per_sec * factor))
+        self.fitted = self.px_per_sec <= self._fit_scale() and self._fit_scale() <= 18.0
+        self.view_start_ms = anchor - int(round(x * 1000.0 / self.px_per_sec))
+        self._constrain()
+        self.viewChanged.emit()
         self.update()
 
     def set_data(
@@ -88,7 +196,7 @@ class TimelineCanvas(QWidget):
         anomalies: list[AnomalyItem],
         manual_points: list[ManualGainPoint],
     ) -> None:
-        self.duration_ms = max(1000, duration_ms)
+        self.update_duration(duration_ms)
         self.wf_times_ms = wf_times_ms
         self.wf_before = wf_before
         self.wf_after = wf_after
@@ -99,6 +207,7 @@ class TimelineCanvas(QWidget):
         self._starts = [cue.start_ms for cue in cues]
         self.anomalies = list(anomalies)
         self.manual_points = deepcopy(manual_points)
+        self.viewChanged.emit()
         self.update()
 
     def set_cues(self, cues: list[SubtitleCue]) -> None:
@@ -114,6 +223,7 @@ class TimelineCanvas(QWidget):
 
     def set_manual_points(self, pts: list[ManualGainPoint]) -> None:
         self.manual_points = deepcopy(pts)
+        self.viewChanged.emit()
         self.update()
 
     def set_playhead(self, ms: int) -> None:
@@ -121,6 +231,7 @@ class TimelineCanvas(QWidget):
         vis_ms = self._visible_duration_ms()
         if self.playhead_ms < self.view_start_ms or self.playhead_ms > self.view_start_ms + vis_ms:
             self.view_start_ms = max(0, min(max(0, self.duration_ms - vis_ms), self.playhead_ms - vis_ms // 4))
+            self.viewChanged.emit()
         self.update()
 
     def set_selected_cue(self, idx: int) -> None:
@@ -131,6 +242,7 @@ class TimelineCanvas(QWidget):
         vis_ms = self._visible_duration_ms()
         self.view_start_ms = max(0, min(max(0, self.duration_ms - vis_ms), ms - vis_ms // 3))
         self.playhead_ms = max(0, min(self.duration_ms, ms))
+        self.viewChanged.emit()
         self.update()
 
     def _visible_duration_ms(self) -> int:
@@ -142,11 +254,11 @@ class TimelineCanvas(QWidget):
         return (ms - self.view_start_ms) * self.px_per_sec / 1000.0
 
     def _x_to_ms(self, x: float) -> int:
-        ms = self.view_start_ms + int(round(x * 1000.0 / max(1.0, self.px_per_sec)))
+        ms = self.view_start_ms + int(round(x * 1000.0 / max(0.0001, self.px_per_sec)))
         return max(0, min(self.duration_ms, ms))
 
     def _ruler_h(self) -> int:
-        return 22
+        return 24
 
     def _wave_rect(self) -> QRectF:
         rh = self._ruler_h()
@@ -177,43 +289,30 @@ class TimelineCanvas(QWidget):
 
         pal = get_palette(self.theme_mode)
         bg_col = QColor(pal.surface)
-        bg_col.setAlpha(196 if not pal.is_dark else 206)
         placeholder_col = QColor(pal.muted)
         outer_border_col = QColor(pal.line)
-        outer_border_col.setAlpha(205 if not pal.is_dark else 160)
-        ruler_bg = QColor(pal.header_bg)
-        ruler_bg.setAlpha(212)
+        ruler_bg = QColor(pal.surface_alt)
         ruler_line = QColor(pal.line)
-        tick_col = QColor(pal.line)
+        tick_col = QColor(pal.muted)
+        tick_col.setAlpha(105)
         tick_txt = QColor(pal.muted)
-        vad_col = QColor(16, 185, 129, 26)
+        vad_col = QColor(_wave_color(pal.is_dark))
+        vad_col.setAlpha(14 if not pal.is_dark else 19)
         before_wf_col = QColor(pal.muted)
-        before_wf_col.setAlpha(120)
-        after_wf_col = QColor(pal.accent)
-        after_wf_col.setAlpha(225)
-        zero_guide_col = QColor(pal.line)
-        gain_curve_col = QColor("#FBBF24" if pal.is_dark else "#D97706")
+        before_wf_col.setAlpha(110)
+        after_wf_col = QColor(_wave_color(pal.is_dark))
+        zero_guide_col = QColor(pal.muted)
+        zero_guide_col.setAlpha(65)
+        gain_curve_col = QColor(_curve_color(pal.is_dark))
         pt_ring_col = QColor(pal.surface)
         pt_text_col = QColor(pal.text)
-        sub_bg_col = QColor(pal.background)
-        sub_bg_col.setAlpha(175 if not pal.is_dark else 190)
-        playhead_col = QColor("#F43F5E" if pal.is_dark else "#E11D48")
-
-        # Rounded canvas
-        clip_path = QPainterPath()
-        clip_path.addRoundedRect(QRectF(0, 0, w, h), 10.0, 10.0)
-        p.setClipPath(clip_path)
+        sub_bg_col = QColor(pal.surface_alt)
+        playhead_col = QColor("#FC6582" if pal.is_dark else "#E22F5E")
         p.fillRect(0, 0, w, h, bg_col)
-
         if self.duration_ms <= 0:
             p.setPen(placeholder_col)
-            p.drawText(
-                QRectF(16, 0, w - 32, h),
-                Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
-                "拖入视频与 SRT 后点击顶部「一键智能修正」，在此查看双层人声波形、自动增益曲线与可拖拽字幕时间轴",
-            )
-            p.setPen(QPen(outer_border_col, 1))
-            p.drawRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1), 10.0, 10.0)
+            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "处理后可在此查看人声波形与字幕")
+            p.end()
             return
 
         wr = self._wave_rect()
@@ -225,23 +324,26 @@ class TimelineCanvas(QWidget):
         p.setPen(QPen(ruler_line, 1))
         p.drawLine(0, self._ruler_h(), w, self._ruler_h())
 
-        step_ms = 1000
-        if self.px_per_sec < 35:
-            step_ms = 5000
-        elif self.px_per_sec < 70:
-            step_ms = 2000
-        elif self.px_per_sec > 200:
-            step_ms = 500
-
+        step_ms = _tick_interval(self.px_per_sec)
         first_tick = (self.view_start_ms // step_ms) * step_ms
-        p.setFont(QFont("Consolas", 8))
+        font = QFont("Consolas")
+        font.setPixelSize(11)
+        p.setFont(font)
         for t in range(first_tick, min(self.duration_ms, vis_end_ms) + step_ms, step_ms):
             x = self._ms_to_x(t)
             p.setPen(tick_col)
-            p.drawLine(QPointF(x, 12), QPointF(x, self._ruler_h()))
+            for i in range(5):
+                xx = x + (step_ms * self.px_per_sec / 5000) * i
+                p.drawLine(QPointF(xx, 15 if i == 0 else 20), QPointF(xx, self._ruler_h()))
             p.setPen(tick_txt)
             sec = t / 1000.0
-            p.drawText(QPointF(x + 4, 15), f"{int(sec // 60)}:{sec % 60:04.1f}")
+            if 0 <= t <= self.duration_ms and x >= -2:
+                number = (f"{int(sec // 60):02d}:{int(sec % 60):02d}" if step_ms >= 1000
+                          else f"{int(sec // 60):02d}:{sec % 60:05.2f}")
+                p.drawText(QPointF(x + 5, 14), number)
+        if not self.wf_times_ms and not self.cues:
+            p.setPen(placeholder_col)
+            p.drawText(wr, Qt.AlignmentFlag.AlignCenter, "可以先预览原片，处理后显示人声波形和字幕")
 
         # VAD bands
         p.setPen(Qt.PenStyle.NoPen)
@@ -261,24 +363,26 @@ class TimelineCanvas(QWidget):
             col = QColor(239, 68, 68, 42) if anom.severity.value == "error" else QColor(245, 158, 11, 32)
             p.fillRect(QRectF(x1, wr.top(), max(3.0, x2 - x1), wr.height()), col)
 
-        # Dual Waveforms
+        # Draw both layers in batches. At overview scale retain each pixel's loudest peak.
         mid_y = wr.center().y()
-        half_h = wr.height() * 0.43
+        half_h = wr.height() * 0.46
         if self.wf_times_ms:
             lo = bisect_left(self.wf_times_ms, self.view_start_ms - 40)
             hi = bisect_right(self.wf_times_ms, vis_end_ms + 40)
-            step = max(1, (hi-lo)//max(w, 1))
-            for idx in range(lo, hi, step):
-                t = self.wf_times_ms[idx]
-                x = self._ms_to_x(t)
-                b_amp = min(1.0, max(self.wf_before[idx:min(hi,idx+step)])) * half_h
-                a_amp = min(1.0, max(self.wf_after[idx:min(hi,idx+step)])) * half_h if idx < len(self.wf_after) else 0.0
-
-                p.setPen(QPen(before_wf_col, 1.4))
-                p.drawLine(QPointF(x, mid_y - b_amp), QPointF(x, mid_y + b_amp))
-
-                p.setPen(QPen(after_wf_col, 1.6))
-                p.drawLine(QPointF(x, mid_y - a_amp), QPointF(x, mid_y + a_amp))
+            step = max(1, ceil((hi - lo) / max(w, 1)))
+            for series, color, shown in ((self.wf_before, before_wf_col, self.show_original),
+                                         (self.wf_after, after_wf_col, self.show_processed)):
+                if not shown or not series:
+                    continue
+                lines = []
+                for idx in range(lo, min(hi, len(series)), step):
+                    x = self._ms_to_x(self.wf_times_ms[idx])
+                    amplitude = min(1.0, max(series[idx:min(hi, idx + step)])) * half_h
+                    if amplitude > 0:
+                        lines.append(QLineF(x, mid_y - amplitude, x, mid_y + amplitude))
+                if lines:
+                    p.setPen(QPen(color, 1.55))
+                    p.drawLines(lines)
 
         # 0 dB guide line
         y_zero = self._gain_db_to_y(0.0, wr)
@@ -286,11 +390,11 @@ class TimelineCanvas(QWidget):
         p.drawLine(QPointF(0, y_zero), QPointF(w, y_zero))
 
         # Auto Gain Curve
-        if self.gain_times_ms:
+        if self.show_gain and self.gain_times_ms:
             path = QPainterPath()
             started = False
             lo = bisect_left(self.gain_times_ms, self.view_start_ms - 80)
-            hi = bisect_right(self.gain_times_ms, vis_end_ms + 80)
+            hi = min(len(self.gain_db), bisect_right(self.gain_times_ms, vis_end_ms + 80))
             for idx in range(lo, hi, max(1, (hi-lo)//max(w, 1))):
                 t = self.gain_times_ms[idx]
                 x = self._ms_to_x(t)
@@ -300,7 +404,7 @@ class TimelineCanvas(QWidget):
                     started = True
                 else:
                     path.lineTo(x, y)
-            p.setPen(QPen(gain_curve_col, 2.0))
+            p.setPen(QPen(gain_curve_col, 1.7))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawPath(path)
 
@@ -324,6 +428,21 @@ class TimelineCanvas(QWidget):
             p.setPen(pt_text_col)
             p.drawText(tag_rect, Qt.AlignmentFlag.AlignCenter, tag_txt)
 
+        # Review marks sit just above the subtitle lane and never change caption text.
+        for row in self.review_markers:
+            if row["end_ms"] < self.view_start_ms or row["start_ms"] > vis_end_ms:
+                continue
+            start, end = self._ms_to_x(row["start_ms"]), self._ms_to_x(row["end_ms"])
+            col = QColor(_marker_color(row["action"] in {"extra", "possible_extra"}, pal.is_dark))
+            shade = QColor(col)
+            shade.setAlpha(32)
+            p.fillRect(QRectF(start, wr.top(), max(6.0, end - start), wr.height()), shade)
+            p.setBrush(col)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawRoundedRect(QRectF(start, wr.bottom() - 7, max(6.0, end - start), 5), 2, 2)
+            p.drawPolygon(QPolygonF([QPointF(start, wr.bottom() - 5),
+                                     QPointF(start, wr.bottom() - 15), QPointF(start + 7, wr.bottom() - 10)]))
+
         # Subtitle Timeline Track
         p.fillRect(sr, sub_bg_col)
         p.setPen(QPen(outer_border_col, 1))
@@ -335,7 +454,7 @@ class TimelineCanvas(QWidget):
                 continue
             x1 = self._ms_to_x(cue.start_ms)
             x2 = self._ms_to_x(cue.end_ms)
-            rect = QRectF(x1, sr.top() + 4, max(6.0, x2 - x1), max(16.0, sr.height() - 8))
+            rect = QRectF(x1 + 0.5, sr.top() + 4, max(1.0, x2 - x1 - 1), max(16.0, sr.height() - 8))
 
             is_sel = idx == self.selected_cue_idx
             has_err = bool(cue.anomaly_flags)
@@ -352,12 +471,14 @@ class TimelineCanvas(QWidget):
 
             p.setPen(QPen(border, 1.6 if is_sel else 1.0))
             p.setBrush(fill)
-            p.drawRoundedRect(rect, 6.0, 6.0)
+            p.drawRoundedRect(rect, 4.0, 4.0)
 
             txt = cue.effective_text.replace("\n", " / ")
             if rect.width() > 26:
-                p.setPen(cue_txt_col)
-                p.drawText(rect.adjusted(6, 2, -6, -2), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, txt)
+                p.setPen(QColor(pal.accent) if is_sel else cue_txt_col)
+                visible = rect.intersected(sr).adjusted(5, 1, -4, -1)
+                clipped = p.fontMetrics().elidedText(txt, Qt.TextElideMode.ElideRight, max(0, int(visible.width())))
+                p.drawText(visible, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, clipped)
 
         # Playhead with draggable NLE cap
         px = self._ms_to_x(self.playhead_ms)
@@ -377,10 +498,7 @@ class TimelineCanvas(QWidget):
             p.setBrush(playhead_col)
             p.drawPolygon(cap)
 
-        # Outer border
-        p.setPen(QPen(outer_border_col, 1))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1), 10.0, 10.0)
+        p.end()
 
     def wheelEvent(self, event: QWheelEvent) -> None:
         if self.duration_ms <= 0:
@@ -391,17 +509,12 @@ class TimelineCanvas(QWidget):
             return
         mods = event.modifiers()
         if mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier):
-            anchor_x = event.position().x()
-            anchor_ms = self._x_to_ms(anchor_x)
-            factor = 1.20 if delta > 0 else (1.0 / 1.20)
-            self.px_per_sec = max(18.0, min(600.0, self.px_per_sec * factor))
-            vis = self._visible_duration_ms()
-            new_start = anchor_ms - int((anchor_x / max(1e-6, self.px_per_sec)) * 1000.0)
-            self.view_start_ms = max(0, min(max(0, self.duration_ms - vis), new_start))
+            self.zoom(1.2 if delta > 0 else 1 / 1.2, event.position().x())
         else:
             vis = self._visible_duration_ms()
             shift = int(vis * 0.18) * (-1 if delta > 0 else 1)
             self.view_start_ms = max(0, min(max(0, self.duration_ms - vis), self.view_start_ms + shift))
+            self.viewChanged.emit()
         self.update()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
@@ -412,8 +525,13 @@ class TimelineCanvas(QWidget):
         sr = self._sub_rect()
         px_playhead = self._ms_to_x(self.playhead_ms)
 
-        if pos.y() <= self._ruler_h() or (
-            event.button() == Qt.MouseButton.LeftButton and abs(pos.x() - px_playhead) <= 9.0
+        marker = self._marker_at(pos)
+        if marker and event.button() == Qt.MouseButton.LeftButton:
+            self.markerActivated.emit(marker)
+            return
+        if event.button() == Qt.MouseButton.LeftButton and (
+            pos.y() <= self._ruler_h() or (not sr.contains(pos) and abs(pos.x() - px_playhead) <= 7.0
+                                         and not self.edit_gain)
         ):
             self._drag_mode = "playhead"
             ms = self._x_to_ms(pos.x())
@@ -441,28 +559,28 @@ class TimelineCanvas(QWidget):
                     return
 
             if event.button() == Qt.MouseButton.LeftButton:
-                before = deepcopy(self.manual_points)
-                t_ms = self._x_to_ms(pos.x())
-                g_db = self._y_to_gain_db(pos.y(), wr)
-                new_pt = ManualGainPoint(time_ms=t_ms, gain_db=g_db, radius_ms=350)
-                after = sorted(deepcopy(self.manual_points) + [new_pt], key=lambda p: p.time_ms)
-                self.manual_points = after
-                self.manualPointsEdited.emit(f"添加局部音量点 ({g_db:+.1f} dB)", before, after)
-                self.update()
+                if self.edit_gain or event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                    self._add_gain(pos)
+                else:
+                    self._drag_mode = "playhead"
+                    self.playhead_ms = self._x_to_ms(pos.x())
+                    self.playheadScrubbed.emit(self.playhead_ms)
+                    self.update()
             return
 
-        if sr.contains(pos):
+        if sr.contains(pos) and event.button() == Qt.MouseButton.LeftButton:
             for idx, cue in enumerate(self.cues):
                 x1 = self._ms_to_x(cue.start_ms)
                 x2 = self._ms_to_x(cue.end_ms)
-                if x1 - 6 <= pos.x() <= x2 + 6:
+                if x1 - 1 <= pos.x() <= x2 + 1:
                     self.selected_cue_idx = idx
                     self.cueSelected.emit(idx)
-                    if abs(pos.x() - x1) <= 7:
+                    handle = min(7.0, max(0.0, (x2 - x1 - 10.0) / 2))
+                    if handle and abs(pos.x() - x1) <= handle:
                         self._drag_mode = "cue_left"
                         self._drag_cue_idx = idx
                         self._drag_before_cues = deepcopy(self.cues)
-                    elif abs(pos.x() - x2) <= 7:
+                    elif handle and abs(pos.x() - x2) <= handle:
                         self._drag_mode = "cue_right"
                         self._drag_cue_idx = idx
                         self._drag_before_cues = deepcopy(self.cues)
@@ -471,6 +589,25 @@ class TimelineCanvas(QWidget):
                         self.playheadSeeked.emit(cue.start_ms)
                     self.update()
                     return
+
+    def _add_gain(self, pos: QPointF):
+        if not self.wf_times_ms:
+            return
+        before = deepcopy(self.manual_points)
+        t_ms = self._x_to_ms(pos.x())
+        g_db = self._y_to_gain_db(pos.y(), self._wave_rect())
+        new_pt = ManualGainPoint(time_ms=t_ms, gain_db=g_db, radius_ms=350)
+        after = sorted(deepcopy(self.manual_points) + [new_pt], key=lambda p: p.time_ms)
+        self.manual_points = after
+        self.manualPointsEdited.emit(f"添加局部音量点 ({g_db:+.1f} dB)", before, after)
+        self.viewChanged.emit()
+        self.update()
+
+    def mouseDoubleClickEvent(self, event):
+        if (not self.edit_gain and self._wave_rect().contains(event.position())
+                and event.button() == Qt.MouseButton.LeftButton and not self._marker_at(event.position())
+                and not (event.modifiers() & Qt.KeyboardModifier.ShiftModifier)):
+            self._add_gain(event.position())
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         pos = event.position()
@@ -487,6 +624,7 @@ class TimelineCanvas(QWidget):
             ms = self._x_to_ms(pos.x())
             self.playhead_ms = ms
             self.playheadScrubbed.emit(ms)
+            self.viewChanged.emit()
             self.update()
             return
         if self._drag_mode == "gain_pt" and 0 <= self._drag_pt_idx < len(self.manual_points):
@@ -506,6 +644,20 @@ class TimelineCanvas(QWidget):
             self.update()
             return
 
+        if marker := self._marker_at(pos):
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            if marker["action"] in {"extra", "possible_extra"}:
+                self.setToolTip(f"疑似多说　{marker.get('asr_text', '')}　·　点击对照")
+            else:
+                self.setToolTip(f"待确认　{marker.get('line_text', '')}　·　点击对照")
+            return
+        if sr.contains(pos):
+            idx = self.cue_at(self._x_to_ms(pos.x()))
+            self.setToolTip(self.cues[idx].effective_text if idx >= 0 else "")
+        elif self.edit_gain:
+            self.setToolTip("点击添加音量点，拖动调整，右键删除")
+        else:
+            self.setToolTip("")
         if self.duration_ms > 0 and (
             pos.y() <= self._ruler_h() or abs(pos.x() - self._ms_to_x(self.playhead_ms)) <= 9.0
         ):
@@ -519,58 +671,140 @@ class TimelineCanvas(QWidget):
                 if abs(pos.x() - x1) <= 7 or abs(pos.x() - x2) <= 7:
                     self.setCursor(Qt.CursorShape.SizeHorCursor)
                     return
-        self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.setCursor(Qt.CursorShape.CrossCursor if self.edit_gain and wr.contains(pos)
+                       else Qt.CursorShape.ArrowCursor)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         if self._drag_mode == "playhead":
             self.playheadScrubEnded.emit()
             self.playheadSeeked.emit(self.playhead_ms)
-        elif self._drag_mode in {"cue_left", "cue_right"}:
+        elif self._drag_mode in {"cue_left", "cue_right"} and self.cues != self._drag_before_cues:
+            self._starts = [cue.start_ms for cue in self.cues]
             self.cuesEdited.emit("调整字幕时间轴", self._drag_before_cues, deepcopy(self.cues))
-        elif self._drag_mode == "gain_pt":
+        elif self._drag_mode == "gain_pt" and self.manual_points != self._drag_before_pts:
+            self.manual_points.sort(key=lambda p: p.time_ms)
             self.manualPointsEdited.emit("调整局部音量点", self._drag_before_pts, deepcopy(self.manual_points))
         self._drag_mode = ""
         self._drag_cue_idx = -1
         self._drag_pt_idx = -1
 
 
-class WaveformTimelineWidget(GlassCard):
-    """Frosted glass card wrapping the interactive waveform & subtitle timeline."""
+class WaveformTimelineWidget(QFrame):
+    """Waveform toolbar with layer toggles and a playhead-anchored time scale."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__("人声波形 · 增益曲线 · 字幕时间轴", parent=parent)
-
+        super().__init__(parent)
+        self.setObjectName("Timeline")
+        layout = column(self)
         bar = QHBoxLayout()
-        legend = QLabel("主色:均衡后  浅灰:原声  黄线:自动增益  圆点:人工节点 · Alt+滚轮缩放 · 拖红线实时预览")
-        legend.setObjectName("MutedLabel")
-        legend.setStyleSheet("font-size: 11px;")
-        bar.addWidget(legend)
-        bar.addStretch()
-        self.btn_zoom_out = QPushButton("缩小 -")
-        self.btn_zoom_out.setToolTip("缩小时间轴 (Alt+滚轮向下 / Ctrl+滚轮向下)")
-        self.btn_zoom_in = QPushButton("放大 +")
-        self.btn_zoom_in.setToolTip("放大时间轴 (Alt+滚轮向上 / Ctrl+滚轮向上)")
-        self.btn_clear_pts = QPushButton("清空节点")
-        bar.addWidget(self.btn_zoom_out)
-        bar.addWidget(self.btn_zoom_in)
-        bar.addWidget(self.btn_clear_pts)
-        self.body().addLayout(bar)
-
+        bar.setContentsMargins(14, 5, 12, 5)
+        bar.setSpacing(4)
         self.canvas = TimelineCanvas()
-        self.body().addWidget(self.canvas, 1)
-
+        bar.addWidget(label("时间轴", "SectionTitle"))
+        bar.addSpacing(8)
+        self.layers = {}
+        for key, text in (("original", "原声"), ("processed", "均衡"), ("gain", "增益")):
+            toggle = button(text, "", f"显示或隐藏{text}图层", style="TrackKey")
+            toggle.setCheckable(True)
+            toggle.setChecked(True)
+            toggle.toggled.connect(lambda on, name=key: self._show_layer(name, on))
+            self.layers[key] = toggle
+            bar.addWidget(toggle)
+        self.waiting = button("待确认", "", "定位下一处待确认片段", style="TrackKey")
+        self.extra = button("多说", "", "定位下一处疑似多说片段", style="TrackKey")
+        self.waiting.clicked.connect(lambda: self._next_marker(False))
+        self.extra.clicked.connect(lambda: self._next_marker(True))
+        bar.addWidget(self.waiting)
+        bar.addWidget(self.extra)
+        bar.addStretch()
+        self.btn_gain = button("编辑增益", "edit", "启用后单击添加音量点，拖动调整，右键删除", size=15)
+        self.btn_gain.setCheckable(True)
+        self.btn_gain.toggled.connect(self._set_gain_tool)
+        self.btn_clear_pts = button("", "delete", "清空本集的手动增益节点，可撤销", size=16)
+        bar.addWidget(self.btn_gain)
+        bar.addWidget(self.btn_clear_pts)
+        bar.addWidget(rule(True))
+        self.btn_zoom_out = button("", "remove", "缩小时间轴  Alt + 滚轮向下", size=16)
+        self.btn_zoom_in = button("", "add", "放大时间轴  Alt + 滚轮向上", size=16)
+        self.btn_fit = button("", "fit", "显示完整剧集", size=18)
+        self.zoom_slider = QSlider(Qt.Orientation.Horizontal)
+        self.zoom_slider.setRange(0, 100)
+        self.zoom_slider.setToolTip("缩放时间轴，滚轮可横向浏览")
+        self.zoom_slider.setAccessibleName("缩放时间轴")
+        self.zoom_slider.setFixedWidth(85)
+        self.zoom_slider.valueChanged.connect(self._set_zoom)
+        for item in (self.btn_zoom_out, self.zoom_slider, self.btn_zoom_in, self.btn_fit):
+            bar.addWidget(item)
+        layout.addLayout(bar)
+        layout.addWidget(self.canvas, 1)
         self.hscroll = QScrollBar(Qt.Orientation.Horizontal)
         self.hscroll.valueChanged.connect(self._on_scroll)
-        self.body().addWidget(self.hscroll)
-
+        layout.addWidget(self.hscroll)
         self.btn_zoom_in.clicked.connect(lambda: self._zoom(1.35))
-        self.btn_zoom_out.clicked.connect(lambda: self._zoom(1.0 / 1.35))
+        self.btn_zoom_out.clicked.connect(lambda: self._zoom(1 / 1.35))
+        self.btn_fit.clicked.connect(self.canvas.fit)
         self.btn_clear_pts.clicked.connect(self._clear_points)
+        self.canvas.viewChanged.connect(self.sync_scrollbar)
+        self.canvas.themeChanged.connect(self._colors)
+        self.canvas.markersChanged.connect(self._markers)
+        self._colors()
+        self._markers()
+        self.sync_scrollbar()
+
+    def _colors(self):
+        pal = get_palette(self.canvas.theme_mode)
+        for target, color in (
+            (self.layers["original"], pal.muted), (self.layers["processed"], _wave_color(pal.is_dark)),
+            (self.layers["gain"], _curve_color(pal.is_dark)), (self.waiting, _marker_color(False, pal.is_dark)),
+            (self.extra, _marker_color(True, pal.is_dark)),
+        ):
+            target.setStyleSheet(
+                f"QPushButton#TrackKey {{ border: none; background: transparent; padding: 4px 6px;"
+                f" font-size: 12px; color: {color}; }}"
+                f"QPushButton#TrackKey:hover {{ background: {pal.surface_alt}; }}"
+                f"QPushButton#TrackKey:unchecked {{ color: {pal.muted}; text-decoration: line-through; }}"
+            )
+        for toggle, name in zip(self.layers.values(), ("原声", "均衡", "增益")):
+            toggle.setText(f"●  {name}")
+
+    def _show_layer(self, name: str, on: bool):
+        setattr(self.canvas, "show_" + name, on)
+        self.canvas.update()
+
+    def _set_gain_tool(self, enabled: bool):
+        self.canvas.edit_gain = enabled
+
+    def _markers(self):
+        total = len(self.canvas.review_markers)
+        pending = sum(row.get("needs_confirmation", False) for row in self.canvas.review_markers)
+        self.waiting.setVisible(bool(pending))
+        self.waiting.setText(f"▴ 待确认 {pending}")
+        self.extra.setVisible(total > pending)
+        self.extra.setText(f"▴ 多说 {total - pending}")
+
+    def _next_marker(self, extra: bool):
+        options = sorted((r for r in self.canvas.review_markers
+                          if (r["action"] in {"extra", "possible_extra"}) == extra), key=lambda r: r["start_ms"])
+        if options:
+            target = next((r for r in options if r["start_ms"] > self.canvas.playhead_ms + 40), options[0])
+            self.canvas.markerActivated.emit(target)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.zoom_slider.setVisible(self.width() >= 835)
+        self.btn_gain.setText("编辑增益" if self.width() >= 780 else "")
+        self.btn_gain.setMaximumWidth(114 if self.width() >= 780 else 30)
 
     def _zoom(self, factor: float) -> None:
-        self.canvas.px_per_sec = max(18.0, min(600.0, self.canvas.px_per_sec * factor))
-        self.sync_scrollbar()
-        self.canvas.update()
+        self.canvas.zoom(factor)
+
+    def _scale_min(self):
+        return min(18.0, self.canvas._fit_scale())
+
+    def _set_zoom(self, value: int):
+        minimum = self._scale_min()
+        scale = minimum * (600.0 / minimum) ** (value / 100)
+        self._zoom(scale / self.canvas.px_per_sec)
 
     def _on_scroll(self, val: int) -> None:
         self.canvas.view_start_ms = val
@@ -592,3 +826,14 @@ class WaveformTimelineWidget(GlassCard):
         self.hscroll.setPageStep(vis)
         self.hscroll.setValue(min(max_start, self.canvas.view_start_ms))
         self.hscroll.blockSignals(False)
+        has_audio = bool(self.canvas.wf_times_ms)
+        self.btn_gain.setEnabled(has_audio)
+        if not has_audio:
+            self.btn_gain.setChecked(False)
+        self.btn_clear_pts.setVisible(bool(self.canvas.manual_points))
+        with QSignalBlocker(self.zoom_slider):
+            minimum = self._scale_min()
+            self.zoom_slider.setValue(round(100 * log10(self.canvas.px_per_sec / minimum) / log10(600 / minimum)))
+        self.hscroll.setEnabled(bool(max_start))
+        for button_item in (self.btn_fit, self.btn_zoom_in, self.btn_zoom_out, self.zoom_slider):
+            button_item.setEnabled(bool(self.canvas.duration_ms))

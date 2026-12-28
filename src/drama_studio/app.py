@@ -42,6 +42,44 @@ def configure_runtime_environment() -> None:
         pass
 
 
+def _check_workbench(app: QApplication, win: MainWindow, clip: Path | None) -> None:
+    """Exercise the actual frozen Qt widgets, codecs and bundled FFmpeg with no live project."""
+    from PySide6.QtCore import QElapsedTimer, QEventLoop, QTimer
+
+    from drama_studio.models import EpisodeTask, SubtitleCue
+
+    win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    win.audio_panel.btn_mute.setChecked(True)
+    win.resize(1280, 720)
+    win.show()
+    app.processEvents()
+    assert win.welcome.isVisible() and not win.welcome.files.icon().isNull()
+    if clip is None:
+        return
+    task = EpisodeTask("smoke", "第01集", str(clip.resolve(strict=True)))
+    win.tasks = [task]
+    win.import_panel.set_tasks(win.tasks, task.task_id)
+    win._on_episode_selected(task.task_id)
+    deadline = QElapsedTimer()
+    deadline.start()
+    while win.monitor.image.isNull() or task.video_path not in win.import_panel.thumbnails.images:
+        if deadline.elapsed() >= 12_000:
+            raise RuntimeError("视频预览或剧集缩略图超时")
+        loop = QEventLoop()
+        QTimer.singleShot(35, loop.quit)
+        loop.exec()
+    assert not win.import_panel.thumbnails.images[task.video_path].isNull()
+    win.monitor.set_cues([SubtitleCue(1, 100, 500, "预览字幕")])
+    win.monitor.seek(100)
+    assert win.monitor.caption == "预览字幕"
+    for key in ("template", "audio", "delivery", "review"):
+        win.inspector.buttons[key].click()
+        app.processEvents()
+        assert win.inspector.pages[key].isVisible() and win.monitor.isVisible()
+    win._on_remove_episode(task.task_id)
+    assert win.welcome.isVisible() and win.monitor.player.source().isEmpty()
+
+
 def main() -> int:
     configure_runtime_environment()
 
@@ -79,8 +117,12 @@ def main() -> int:
 
     win = MainWindow(store, enable_bridge=not (smoke_test or smoke_e2e))
     if not (smoke_test or smoke_e2e):
+        from drama_studio.diagnostics import install_gui_exception_log
+        install_gui_exception_log(win.run_log)
         win.release_checker.start()
     if smoke_test or smoke_e2e:
+        clip = Path(sys.argv[sys.argv.index("--preview-file") + 1]) if "--preview-file" in sys.argv else None
+        _check_workbench(app, win, clip)
         # Verify frozen binary dependencies (FFmpeg, ffprobe, Silero VAD, jieba, Qt widgets)
         ff, fp = find_ffmpeg_binaries()
         assert ff.is_file() and fp.is_file(), "FFmpeg/ffprobe missing in bundle"
@@ -103,6 +145,18 @@ def main() -> int:
         from drama_studio.cache import stable_param_hash
         from drama_studio.nlp.script_matcher import match_asr_to_script
         assert callable(stable_param_hash) and callable(match_asr_to_script)
+        panel = win.template_panel
+        panel.btn_preset_169.click()
+        assert panel.chars_spin.value() == 15 and panel.btn_1line.isChecked()
+        panel.combo_tpl_lang.setCurrentIndex(panel.combo_tpl_lang.findData("en"))
+        assert panel.btn_preset_169.isChecked() and panel.chars_spin.value() == 40 and panel.btn_1line.isChecked()
+        panel.btn_preset_916.click()
+        assert panel.chars_spin.value() == 28 and panel.btn_2line.isChecked()
+        panel.chars_spin.setValue(29)
+        panel.btn_save_tpl.click()
+        assert len(store.templates) == 4
+        assert ConfigStore(store.base_dir).builtin("en", "9:16").max_chars_per_line == 29
+        panel.combo_tpl_lang.setCurrentIndex(panel.combo_tpl_lang.findData("zh"))
         win.template_panel.chars_slider.setValue(14)
         win.template_panel.btn_2line.click()
         assert win.template_panel.current_template().max_lines == 2
@@ -152,14 +206,18 @@ def main() -> int:
         try:
             idx = sys.argv.index("--handoff-file")
             handoff_p = Path(sys.argv[idx + 1])
-            if handoff_p.is_file():
-                import json
-                from PySide6.QtCore import QTimer
+            import json
+            from PySide6.QtCore import QTimer
 
-                payload = json.loads(handoff_p.read_text(encoding="utf-8"))
-                QTimer.singleShot(250, lambda p=payload, window=win: window._on_xiaolu_handoff(p))
-        except Exception:
-            pass
+            payload = json.loads(handoff_p.read_text(encoding="utf-8-sig"))
+            if not isinstance(payload, dict):
+                raise ValueError("交接内容不是有效的项目对象")
+            QTimer.singleShot(250, lambda p=payload, window=win: window._on_xiaolu_handoff(p))
+        except (IndexError, OSError, ValueError) as exc:
+            message = f"无法接收工具箱任务，请检查交接文件。{exc}"
+            win.run_log.record(message)
+            win.anomaly_log_panel.append_log(message)
+            win.lbl_status.setText(message)
     rc = app.exec()
     win.audio_panel.release_sources()
     del win

@@ -211,7 +211,7 @@ def test_gui_auto_extract_project_persistence_and_handoff(tmp_path: Path, monkey
         rough_dir.mkdir(parents=True)
         for ep in (53, 54):
             (rough_dir / f"{ep}.mp4").write_bytes(b"0")
-        docx_path = _make_docx(
+        _make_docx(
             proj_dir / "清冷权臣好好亲.docx",
             [
                 "第52集",
@@ -253,8 +253,14 @@ def test_gui_auto_extract_project_persistence_and_handoff(tmp_path: Path, monkey
         dlg.close()
         app.processEvents()
     finally:
-        win.close()
+        from PySide6.QtCore import QEvent
+
+        for worker in list(win._probe_workers):
+            assert worker.wait(5000)
         app.processEvents()
+        assert win.close()
+        win.deleteLater()
+        app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
 def test_pairing_and_config_store_persistence(tmp_path: Path) -> None:

@@ -526,11 +526,7 @@ def process_voice_leveling(
     wf_times, wf_before = _downsample_peak_envelope(data, sample_rate, bin_ms=20)
     _, wf_after = _downsample_peak_envelope(final_audio, sample_rate, bin_ms=20)
 
-    # Compute actual effective gain curve (including compressor/limiter) on 20ms bins
-    eps = 1e-6
-    before_abs = np.abs(data if channels == 1 else np.mean(data, axis=1))
-    after_abs = np.abs(final_audio if channels == 1 else np.mean(final_audio, axis=1))
-    # Use smoothed planned gain_db + limiter reduction where signal exceeded ceiling
+    # The editor displays the planned gain. The measured peaks above include the limiter.
     g_times, g_vals = _downsample_curve(gain_db, sample_rate, bin_ms=20)
 
     report = AudioAnalysisReport(

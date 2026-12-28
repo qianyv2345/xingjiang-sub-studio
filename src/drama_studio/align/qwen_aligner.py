@@ -256,7 +256,7 @@ class Qwen3AlignerBackend:
                 raise
 
             be_label = f"{self.name} [{used_dev}]"
-            for row, res in zip(batch, results):
+            for row, res in zip(batch, results, strict=True):
                 orig_idx, ws, we = row[0], row[1], row[2]
                 if not res or not res.items:
                     outputs[orig_idx] = AlignerOutput(char_timings=[], backend_name=be_label)

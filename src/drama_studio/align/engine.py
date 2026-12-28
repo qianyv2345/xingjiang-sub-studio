@@ -14,6 +14,7 @@ from drama_studio.align.base import UtteranceWindow
 from drama_studio.align.funasr_aligner import FunASRAlignerBackend
 from drama_studio.align.qwen_aligner import Qwen3AlignerBackend
 from drama_studio.align.runtime import MODEL_POOL
+from drama_studio.align.tail_retry import retry_stretched_tails
 from drama_studio.models import (
     AlignmentConfig,
     AnomalyItem,
@@ -83,6 +84,7 @@ class ForcedAlignmentStageResult:
     extra_phrases: list[str]
     pre_warnings: list[AnomalyItem]
     script_mismatch_ratio: float | None = None
+    cacheable: bool = True
 
 
 @dataclass
@@ -217,6 +219,13 @@ def _find_nearest_vad_valley(
     return best_mid
 
 
+def _speech_boundary(left_end: int, right_start: int, vad_spans: list[tuple[int, int]]) -> int:
+    """Select a common cut between cues, never a silence preceding the left utterance."""
+    midpoint = (left_end + right_start) // 2
+    valley = _find_nearest_vad_valley(midpoint, vad_spans, min_gap_ms=140, max_dist_ms=1200)
+    return valley if valley is not None and left_end <= valley <= right_start else midpoint
+
+
 def _group_cues_into_windows(
     cues: list[SubtitleCue],
     vad_spans: list[tuple[int, int]],
@@ -266,7 +275,7 @@ def _group_cues_into_windows(
         prev_strong_end = bool(prev_txt) and prev_txt[-1] in STRONG_PUNCT
         # Check whether a real VAD silence gap separates prev_cue and cur_cue around boundary
         valley = _find_nearest_vad_valley((prev_e + cur_s) // 2, vad_spans, min_gap_ms=220, max_dist_ms=900)
-        has_vad_sep = valley is not None and (prev_strong_end or gap >= 420)
+        has_vad_sep = valley is not None and prev_e <= valley <= cur_s and (prev_strong_end or gap >= 420)
         if (gap <= 1300 and not has_vad_sep) and span_dur <= max_window_ms:
             cur.append(item)
         else:
@@ -291,16 +300,12 @@ def _group_cues_into_windows(
         if g_idx == 0:
             prev_limit = 0
         else:
-            approx_prev = (groups[g_idx - 1][-1][1] + raw_s) // 2
-            valley_prev = _find_nearest_vad_valley(approx_prev, vad_spans, min_gap_ms=140, max_dist_ms=1200)
-            prev_limit = valley_prev if valley_prev is not None else approx_prev
+            prev_limit = _speech_boundary(groups[g_idx - 1][-1][1], raw_s, vad_spans)
 
         if g_idx == len(groups) - 1:
             next_limit = duration_ms
         else:
-            approx_next = (raw_e + groups[g_idx + 1][0][0]) // 2
-            valley_next = _find_nearest_vad_valley(approx_next, vad_spans, min_gap_ms=140, max_dist_ms=1200)
-            next_limit = valley_next if valley_next is not None else approx_next
+            next_limit = _speech_boundary(raw_e, groups[g_idx + 1][0][0], vad_spans)
 
         # Keep true ASR window boundaries intact when groups are derived from Stage 2 VAD-bounded windows
         if has_src_win:
@@ -347,12 +352,13 @@ def _group_cues_into_windows(
             )
         )
     for left, right in zip(windows, windows[1:]):
-        if (left.window_end_ms <= right.window_start_ms or left.cues[-1].src_win_start_ms < 0
-                or right.cues[0].src_win_start_ms < 0):
+        if left.window_end_ms <= right.window_start_ms:
             continue
-        # Oversized or overlapping ASR windows still share exactly one boundary,
-        # based on the two adjacent utterances' own timestamps.
+        # Short windows may have grown to the 200 ms inference minimum, including for SRT.
+        # Split their overlap once instead of sending the same audio to both utterances.
         cut = (left.cues[-1].end_ms + right.cues[0].start_ms) // 2
+        if left.cues[-1].src_win_start_ms < 0 and right.cues[0].src_win_start_ms < 0:
+            cut += global_offset_ms
         minimum = max(left.window_start_ms + 1, right.window_start_ms)
         maximum = min(right.window_end_ms - 1, left.window_end_ms)
         if minimum <= maximum:
@@ -452,6 +458,7 @@ def _apply_spacing_and_bridge(
         cues,
         min_gap_ms=1,
         min_duration_ms=min(80, template.min_duration_ms),
+        preserve_order=True,
     )
     if len(ordered) <= 1:
         return ordered
@@ -491,6 +498,7 @@ def _apply_spacing_and_bridge(
         ordered,
         min_gap_ms=1,
         min_duration_ms=min(80, template.min_duration_ms),
+        preserve_order=True,
     )
 
 
@@ -993,7 +1001,27 @@ def relayout_cues_with_template(
         prev_ended_strong = ended_strong
         return current_relayout_turn
 
-    for cue in cues:
+    # Reflow the wording the editor is showing. A previous manual correction
+    # must not be replaced with the original recognizer text.
+    source = deepcopy(cues)
+    for cue in source:
+        current = cue.effective_text
+        if extract_canonical_spoken_sequence(current) != extract_canonical_spoken_sequence(cue.raw_text):
+            cue.raw_text = current
+            chars = [ct for ct in cue.char_timings if ct.char.isalnum()]
+            words = [ch for ch in current if ch.isalnum()]
+            if len(chars) == len(words):
+                for stamp, value in zip(chars, words, strict=True):
+                    stamp.char = value
+            else:
+                cue.char_timings = []
+        if cue.locked:
+            cue.index = len(out) + 1
+            _next_turn_flag(cue.turn_id, True)
+            out.append(cue)
+            raw_bounds.append((cue.start_ms, cue.end_ms))
+            pad_mask.append(False)
+            continue
         if cue.char_timings and template.smart_semantic_split and template.auto_split_long:
             tokens = build_unit_tokens(
                 cue.raw_text,
@@ -1072,7 +1100,7 @@ def relayout_cues_with_template(
         pad_mask=pad_mask,
         vad_spans=vad_spans,
     )
-    ok, _ = verify_text_integrity(cues, final_cues)
+    ok, _ = verify_text_integrity(source, final_cues)
     anomalies = run_quality_checks(final_cues, template, vad_spans, audio_16k, duration_ms)
     return final_cues, anomalies, ok
 
@@ -1246,6 +1274,7 @@ def run_forced_alignment_only(
     language: str = "auto",
     apply_script_turns: bool = True,
     skip_global_offset: bool = False,
+    prefer_qwen: bool = False,
     unload_after: bool = True,
     progress_cb: Callable[[float, str], None] | None = None,
 ) -> ForcedAlignmentStageResult:
@@ -1325,7 +1354,7 @@ def run_forced_alignment_only(
                         free_mb = torch.cuda.mem_get_info(0)[0] / (1024 * 1024)
                     except Exception:
                         free_mb = 0
-                chosen_be = qwen_be if alignment_cfg.resource_mode != "low" and free_mb >= 2300 else funasr_be
+                chosen_be = qwen_be if alignment_cfg.resource_mode != "low" and (prefer_qwen or free_mb >= 2300) else funasr_be
             elif funasr_be.is_available():
                 chosen_be = funasr_be
             elif qwen_be.is_available():
@@ -1390,6 +1419,8 @@ def run_forced_alignment_only(
 
     aligned_windows: list[AlignedUtteranceData] = []
     used_backend_runtime = aligner_label
+    fallback_windows = 0
+    fallback_backend = ""
     extra_phrases = list(dict.fromkeys((list(script_doc.characters) if script_doc else []) + alignment_cfg.protected_terms))
 
     try:
@@ -1414,8 +1445,10 @@ def run_forced_alignment_only(
                         progress_cb=progress_cb,
                     )
                     batched_outputs = [None] * len(windows)
-                    for idx, out_item in zip(active_idx, batch_res):
+                    for idx, out_item in zip(active_idx, batch_res, strict=True):
                         batched_outputs[idx] = out_item
+                except InterruptedError:
+                    raise
                 except Exception as exc:
                     batched_outputs = None
                     used_backend_runtime = f"{aligner_label} (批处理回退单条: {exc})"
@@ -1447,7 +1480,8 @@ def run_forced_alignment_only(
 
             if chosen_be is not None and spoken_clean:
                 try:
-                    if batched_outputs is not None and batched_outputs[w_idx] is not None:
+                    if (batched_outputs is not None and batched_outputs[w_idx] is not None
+                            and batched_outputs[w_idx].char_timings):
                         out = batched_outputs[w_idx]
                     else:
                         out = chosen_be.align_utterance(
@@ -1461,6 +1495,8 @@ def run_forced_alignment_only(
                         )
                     char_timings = out.char_timings
                     used_backend_runtime = out.backend_name
+                    if not char_timings:
+                        raise RuntimeError("模型未返回逐字时间")
 
                     # Rescue isolated short utterance if ForcedAligner latched onto leading silence
                     if char_timings and vad_spans:
@@ -1470,13 +1506,13 @@ def run_forced_alignment_only(
                             cand_vad = [
                                 (vs, ve)
                                 for vs, ve in vad_spans
-                                if ve >= win.window_start_ms - 800 and vs <= win.window_end_ms + 800 and (ve - vs) >= 80
+                                if ve > win.window_start_ms and vs < win.window_end_ms and (ve - vs) >= 80
                             ]
                             if cand_vad:
                                 al_mid = (al_s + al_e) // 2
                                 vs_near, ve_near = min(cand_vad, key=lambda sp: abs(((sp[0] + sp[1]) // 2) - al_mid))
-                                retry_s = max(0, vs_near - 120)
-                                retry_e = min(duration_ms, ve_near + 120)
+                                retry_s = max(win.window_start_ms, vs_near - 120)
+                                retry_e = min(win.window_end_ms, ve_near + 120)
                                 if retry_e - retry_s >= 180 and (retry_s != win.window_start_ms or retry_e != win.window_end_ms):
                                     out_retry = chosen_be.align_utterance(
                                         audio_16k,
@@ -1495,9 +1531,56 @@ def run_forced_alignment_only(
                                         )
                                         if ov_retry >= ov_init + 0.25:
                                             char_timings = out_retry.char_timings
+                except InterruptedError:
+                    raise
                 except Exception as exc:
-                    char_timings = []
-                    used_backend_runtime = f"{aligner_label} (异常回退: {exc})"
+                    # An optional second pass must never discard a valid first pass.
+                    if not char_timings:
+                        reason = str(exc)
+                        other = funasr_be if chosen_be is qwen_be else qwen_be
+                        if alignment_cfg.backend == "auto" and eff_lang == "zh" and other.is_available():
+                            try:
+                                replacement = other.align_utterance(
+                                    audio_16k, win.window_start_ms, win.window_end_ms, win.clean_text,
+                                    language=eff_lang, device=alignment_cfg.device, cache_dir=cache_dir,
+                                )
+                                char_timings = replacement.char_timings
+                                fallback_backend = replacement.backend_name
+                            except InterruptedError:
+                                raise
+                            except Exception as secondary:
+                                reason += f"；备用模型：{secondary}"
+                        if not char_timings:
+                            if not alignment_cfg.allow_vad_fallback:
+                                raise RuntimeError(
+                                    f"{aligner_label} 在 {win.window_start_ms / 1000:.2f} 秒对齐失败，"
+                                    f"未使用估算时间。请检查模型或切换对齐引擎后重试。{reason}"
+                                ) from exc
+                            fallback_backend = "VAD 估算时间"
+                        fallback_windows += 1
+                        pre_warnings.append(AnomalyItem(
+                            AnomalyType.LOW_CONFIDENCE, AnomalySeverity.WARNING,
+                            win.window_start_ms, win.window_end_ms, win.cues[0].index,
+                            f"{aligner_label} 对齐失败，本段改用 {fallback_backend}。{reason}",
+                            "请试听这一段的时间，可重新对齐。",
+                        ))
+
+            if char_timings and chosen_be is qwen_be and eff_lang == "zh":
+                try:
+                    char_timings = retry_stretched_tails(
+                        win, char_timings,
+                        lambda s, e, text: qwen_be.align_utterance(
+                            audio_16k, s, e, text, language=eff_lang, device=alignment_cfg.device, cache_dir=cache_dir
+                        ).char_timings,
+                    )
+                except InterruptedError:
+                    raise
+                except Exception as exc:
+                    pre_warnings.append(AnomalyItem(
+                        AnomalyType.LOW_CONFIDENCE, AnomalySeverity.INFO,
+                        win.window_start_ms, win.window_end_ms, win.cues[0].index,
+                        f"尾字复核失败，保留初次对齐。{exc}", "请复核本段末尾。",
+                    ))
 
             if not char_timings:
                 char_timings = _vad_fallback_align(audio_16k, win, vad_spans)
@@ -1530,7 +1613,8 @@ def run_forced_alignment_only(
     return ForcedAlignmentStageResult(
         aligned_windows=aligned_windows,
         global_offset_ms=global_offset,
-        aligner_used=used_backend_runtime,
+        aligner_used=(f"{used_backend_runtime} · {fallback_windows} 段已切换引擎" if fallback_windows else used_backend_runtime),
+        cacheable=not fallback_windows,
         effective_language=eff_lang,
         extra_phrases=extra_phrases,
         pre_warnings=pre_warnings,
@@ -1557,7 +1641,7 @@ def segment_aligned_windows_to_cues(
             global_offset_ms=align_stage.global_offset_ms,
             aligner_used=align_stage.aligner_used,
             nlp_used=alignment_cfg.nlp_backend,
-            text_integrity_ok=True,
+            text_integrity_ok=verify_text_integrity(raw_cues, [])[0],
         )
 
     eff_lang = template.language if template.language in {"zh", "en"} else align_stage.effective_language

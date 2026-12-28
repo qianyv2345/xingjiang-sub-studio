@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 import math
-import re
 from typing import Literal
 
 from drama_studio.models import CharTimestamp, SubtitleCue, SubtitleTemplate
@@ -934,7 +933,7 @@ def verify_text_integrity(original_cues: list[SubtitleCue], processed_cues: list
     proc_seq = extract_canonical_spoken_sequence(" ".join(c.effective_text for c in processed_cues))
     if orig_seq == proc_seq:
         return True, ""
-    return (
-        False,
-        f"台词文字序列一致性校验失败：原文 {len(orig_seq)} 字，处理后 {len(proc_seq)} 字。",
-    )
+    first = next((i for i, (a, b) in enumerate(zip(orig_seq, proc_seq)) if a != b),
+                 min(len(orig_seq), len(proc_seq)))
+    kind = "字数相同，顺序或内容有变化" if len(orig_seq) == len(proc_seq) else f"原文 {len(orig_seq)} 字，处理后 {len(proc_seq)} 字"
+    return False, f"对白从第 {first + 1} 字起不一致（{kind}）。"

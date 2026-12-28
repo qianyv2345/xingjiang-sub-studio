@@ -32,6 +32,10 @@ def save_session(base, project_id, tasks, current):
                 "progress",
                 "status_message",
                 "error_message",
+                "confirmed_srt_path",
+                "confirmed_script_path",
+                "qc_status",
+                "source_stamp",
             )
         }
         row.update(
@@ -60,10 +64,17 @@ def load_session(base, project_id):
     if not path.exists():
         return [], ""
     doc = json.loads(path.read_text(encoding="utf8"))
-    if doc.get("version") != 1 or not isinstance(doc.get("tasks"), list):
+    if not isinstance(doc, dict) or doc.get("version") != 1 or not isinstance(doc.get("tasks"), list):
         raise ValueError("无法读取此版本的工作队列")
     tasks = []
+    ids = set()
     for row in doc["tasks"]:
+        if not isinstance(row, dict) or any(not isinstance(row.get(k), str) or not row[k]
+                                           for k in ("task_id", "episode_label", "video_path")):
+            raise ValueError("工作队列包含不完整的剧集记录")
+        if row["task_id"] in ids:
+            raise ValueError("工作队列包含重复的剧集标识")
+        ids.add(row["task_id"])
         row = dict(row)
         if row.get("local_manual_points") is not None:
             row["local_manual_points"] = [
@@ -85,7 +96,19 @@ def load_session(base, project_id):
                 status_message="上次处理中断，可复用阶段缓存",
             )
         tasks.append(EpisodeTask(**row))
-    return tasks, doc.get("current", "")
+    current = doc.get("current")
+    return tasks, current if current in ids else (tasks[0].task_id if tasks else "")
+
+
+def preserve_unreadable_session(base, project_id):
+    """Keep a byte-for-byte copy before allowing a new queue to replace an unreadable one."""
+    from uuid import uuid4
+
+    path = Path(base) / "sessions" / (project_id + ".json")
+    backup = path.with_suffix(f".unreadable-{uuid4().hex[:10]}.bak")
+    with backup.open("xb") as dest:
+        dest.write(path.read_bytes())
+    return backup
 
 
 def result_directory(base, project_id, task_id):
@@ -104,19 +127,28 @@ def _task_inputs(task):
         compute_file_hash(task.script_path),
         compute_file_hash(task.srt_path),
         task.selected_audio_index,
+        task.resolve_effective_mode().value,
+        task.language_override,
     ]
+
+
+def _edit_filename(task, preview=False):
+    # Switching between a corrected SRT and direct generation must never
+    # overwrite the other mode's manual text or confirmation history.
+    return "preview.json" if preview else f"edit-{task.resolve_effective_mode().value}.json"
 
 
 def save_edit_state(base, project, task, result):
     data = asdict(result)
     # Enums used here derive from str; all payloads remain plain, reviewable JSON.
+    name = _edit_filename(task, result.delivery_qc.get("status") == "preview")
     write_json(
-        result_directory(base, project, task.task_id) / "edit.json",
+        result_directory(base, project, task.task_id) / name,
         {"version": 1, "inputs": _task_inputs(task), "data": data},
     )
 
 
-def load_edit_state(base, project, task):
+def load_edit_state(base, project, task, *, preview=False):
     from drama_studio.cache import _cue_from_dict, _anomaly_from_dict
     from drama_studio.models import (
         AudioAnalysisReport,
@@ -126,13 +158,22 @@ def load_edit_state(base, project, task):
         PipelineResult,
     )
 
-    path = result_directory(base, project, task.task_id) / "edit.json"
+    folder = result_directory(base, project, task.task_id)
+    path = folder / _edit_filename(task, preview)
+    if not path.exists():
+        # Read legacy data in place. Subsequent saves use a mode-specific file.
+        path = folder / "edit.json"
     if not path.is_file() or not Path(task.video_path).is_file():
         return None
     doc = json.loads(path.read_text(encoding="utf8"))
-    if doc.get("version") != 1 or doc.get("inputs") != _task_inputs(task):
+    if not isinstance(doc, dict) or doc.get("version") != 1 or not isinstance(doc.get("data"), dict):
         return None
+    stored, current = doc.get("inputs"), _task_inputs(task)
     data = doc["data"]
+    if stored != current:
+        # Previous builds stored only the first five fields. Honour their actual mode.
+        if stored != current[:5] or data.get("task_mode_used") != current[5] or current[6] != "auto":
+            return None
     media = data["media_info"]
     media["orientation"] = Orientation(media["orientation"])
     media["audio_tracks"] = [AudioTrackInfo(**track) for track in media["audio_tracks"]]

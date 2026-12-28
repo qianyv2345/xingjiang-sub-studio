@@ -186,12 +186,18 @@ class JobQueue:
             ret["result"] = json.loads(ret["result"])
         return ret
 
-    def history(self):
+    def history(self, *, with_titles: bool = False):
+        # Keep CLI history stable. The window needs the project and episode,
+        # never the full job body, model parameters or absolute input paths.
+        columns = "id,state,progress,phase,error,attempts,priority,updated"
+        if with_titles:
+            columns += (
+                ",CASE WHEN json_valid(body) THEN json_extract(body, '$.project_name') END AS project_name"
+                ",CASE WHEN json_valid(body) THEN json_extract(body, '$.episode') END AS episode"
+            )
         return [
             dict(r)
-            for r in self.db.execute(
-                "SELECT id,state,progress,phase,error,attempts,priority,updated FROM jobs ORDER BY updated DESC"
-            )
+            for r in self.db.execute(f"SELECT {columns} FROM jobs ORDER BY updated DESC")
         ]
 
     def control(self, ident, action, priority=None):
@@ -317,7 +323,7 @@ class JobQueue:
                         (
                             state,
                             json.dumps(result, ensure_ascii=False),
-                            state,
+                            "等待文稿确认" if result.get("review_id") else state,
                             time.time(),
                             ident,
                         ),
@@ -382,15 +388,7 @@ def execute_job(body, store, progress, publishing):
             if (info.video_frame_count != binding_range["render_end"] - binding_range["render_start"]
                     or info.frame_rate_mode == "variable_observed"):
                 raise ValueError("粗剪视频的实际帧数或帧间隔与入队范围不符")
-        tpl = (
-            SubtitleTemplate.preset_english_default()
-            if language == "en"
-            else (
-                SubtitleTemplate.preset_landscape_16_9()
-                if info.width >= info.height
-                else SubtitleTemplate.preset_portrait_9_16()
-            )
-        )
+        tpl = store.builtin("en" if language == "en" else "zh", "16:9" if info.width >= info.height else "9:16")
         tpl = SubtitleTemplate.from_dict(
             {**tpl.to_dict(), **body.get("subtitle_template", {})}
         )
@@ -427,7 +425,17 @@ def execute_job(body, store, progress, publishing):
             Path(store.preferences["model_cache_dir"]),
             Path(store.preferences["work_cache_dir"]),
             progress_cb=progress,
+            templates_by_lang={t.template_id: t for t in store.templates if t.is_builtin},
         )
+        review_id = ""
+        if result.delivery_qc["status"] == "awaiting_confirmation":
+            from drama_studio.bridge.job_review import prepare_review
+            from drama_studio.exporters.exporter import export_episode_outputs
+
+            review_id = prepare_review(store.base_dir, binding, result)
+            if not review_id:
+                progress(0.98, "文稿已逐句确认，正在导出")
+                export_episode_outputs(result, export)
         progress(0.99, "复核交付文件")
         data = dict(
             protocol=PROTOCOL,
@@ -454,10 +462,16 @@ def execute_job(body, store, progress, publishing):
         if body.get("render_binding"):
             data["render_binding"] = body["render_binding"]
             data["toolbox_port"] = body.get("toolbox_port", 18799)
-        if result.delivery_qc["status"] == "blocked":
+        if result.delivery_qc["status"] in {"blocked", "awaiting_confirmation"}:
+            # The headless protocol has no review dialog. Never publish or
+            # automatically return an unconfirmed file as a successful job.
+            if result.delivery_qc["status"] == "awaiting_confirmation":
+                data["review_id"] = review_id
+                data["qc"] = {**result.delivery_qc, "status": "blocked", "reason": "awaiting_confirmation",
+                              "review_id": review_id, "action": "在星酱批量任务中心选择本集，点击「试听确认」后重新入队。"}
             # Leave the diagnostic report accessible; only a validated package is published.
             report = output / (ident + ".qc.json")
-            write_json(report, result.delivery_qc)
+            write_json(report, data["qc"])
             data.update(files={"qc": str(report)}, sha256={"qc": _sha(report)})
             return data
         write_json(deliver / "result.json", data)

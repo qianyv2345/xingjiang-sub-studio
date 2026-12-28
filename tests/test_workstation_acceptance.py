@@ -6,7 +6,7 @@ import subprocess
 
 import numpy as np
 import pytest
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QEvent, QEventLoop, QTimer
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtNetwork import QNetworkReply
 from PySide6.QtWidgets import QApplication
@@ -231,6 +231,8 @@ def test_update_timer_deduplicates_and_handles_failure(tmp_path):
     checker._finished()
     assert "timeout" in status[-1] and checker.reply is None
     checker.timer.stop()
+    checker.deleteLater()
+    gui.sendPostedEvents(checker, QEvent.Type.DeferredDelete)
 
 
 def test_english_editor_preserves_words_and_video_decodes():
@@ -248,8 +250,6 @@ def test_english_editor_preserves_words_and_video_decodes():
     clock = QMediaPlayer()
     preview = VideoPreview(clock, None)
     video = Path(__file__).parent / "fixtures" / "第01集_粗剪.mp4"
-    from PySide6.QtCore import QEventLoop
-
     loop = QEventLoop()
     seen = []
 
@@ -259,17 +259,29 @@ def test_english_editor_preserves_words_and_video_decodes():
             loop.quit()
 
     preview.video.videoSink().videoFrameChanged.connect(frame)
-    preview.open_video(video)
-    preview.toggle_play()
     timer = QTimer()
     timer.setSingleShot(True)
     timer.timeout.connect(loop.quit)
-    timer.start(9000)
-    if not seen:
-        loop.exec()
-    preview.close()
-    editor.close()
-    assert seen and all(w > 0 and h > 0 for w, h in seen)
+    preview.own_audio.setVolume(0)
+    try:
+        for _ in range(2):
+            seen.clear()
+            preview.open_video(video)
+            preview.toggle_play()
+            timer.start(9000)
+            if not seen:
+                loop.exec()
+            timer.stop()
+            assert seen and all(w > 0 and h > 0 for w, h in seen)
+            assert preview.close()
+            assert preview.player.source().isEmpty()
+    finally:
+        timer.stop()
+        preview.close()
+        editor.close()
+        preview.deleteLater()
+        editor.deleteLater()
+        gui.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
 def test_revision_note_requires_scene_confirmation_and_duplicate_review(tmp_path):
@@ -458,3 +470,6 @@ def test_editor_can_repair_a_blocked_order_and_undo_it():
     assert result.delivery_qc["status"] == "pending"
     view.undo_stack.undo()
     assert not result.text_integrity_ok and mismatch in result.anomalies
+    view.undo_stack.clear()
+    view.undo_stack.deleteLater()
+    gui.sendPostedEvents(view.undo_stack, QEvent.Type.DeferredDelete)

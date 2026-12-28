@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 import re
 import uuid
@@ -110,114 +111,142 @@ def _scan_dropped_paths(paths: list[str | Path]) -> tuple[list[Path], list[Path]
     return _dedup_paths(videos), _dedup_paths(srts), _dedup_paths(scripts)
 
 
-def _match_candidate_for_stems(
-    anchor_paths: list[Path],
-    candidates: list[Path],
-    allow_single_fallback: bool = False,
-) -> Path | None:
-    """Match a candidate SRT/script file against one or more anchor paths (video/srt stems)."""
-    if not candidates:
-        return None
-    # Pass 1: exact stem (prefer same dir first)
-    for anchor in anchor_paths:
-        for cand in candidates:
-            if cand.stem == anchor.stem and cand.parent == anchor.parent:
-                return cand
-    for anchor in anchor_paths:
-        for cand in candidates:
-            if cand.stem == anchor.stem:
-                return cand
-    # Pass 2: normalized fuzzy key
-    for anchor in anchor_paths:
-        ak = normalize_match_key(anchor.stem)
-        if ak:
-            for cand in candidates:
-                if normalize_match_key(cand.stem) == ak:
-                    return cand
-    # Pass 3: same episode number
-    for anchor in anchor_paths:
-        ep = extract_episode_number(anchor.stem)
-        if ep is not None:
-            for cand in candidates:
-                if extract_episode_number(cand.stem) == ep:
-                    return cand
-    # Pass 4: single candidate fallback
-    if allow_single_fallback and len(candidates) == 1:
-        return candidates[0]
-    return None
+def episode_conflict(video: str | Path, sidecar: str | Path) -> bool:
+    """A single file or a selected queue row is never evidence against two explicit numbers."""
+    video_no = extract_episode_number(Path(video).stem)
+    sidecar_no = extract_episode_number(Path(sidecar).stem)
+    return video_no is not None and sidecar_no is not None and video_no != sidecar_no
+
+
+def _match_rank(task: EpisodeTask, candidate: Path, *, single: bool) -> int:
+    video = Path(task.video_path)
+    if episode_conflict(video, candidate):
+        return 0
+    same_dir = video.parent == candidate.parent
+    if video.stem.casefold() == candidate.stem.casefold():
+        return 8 if same_dir else 7
+    key = normalize_match_key(video.stem)
+    if key and key == normalize_match_key(candidate.stem):
+        return 6 if same_dir else 5
+    number = extract_episode_number(video.stem)
+    if number is None:
+        number = extract_episode_number(task.episode_label)
+    other = extract_episode_number(candidate.stem)
+    if number is not None and other is not None:
+        return (4 if same_dir else 3) if number == other else 0
+    if candidate.suffix.lower() in SUPPORTED_SCRIPT_EXTS and task.srt_path:
+        if Path(task.srt_path).stem.casefold() == candidate.stem.casefold():
+            return 2
+    return 1 if single else 0
+
+
+def _unique_matches(tasks: list[EpisodeTask], paths: list[Path]) -> dict[str, Path]:
+    """Match both sides at their strongest rank, leaving ambiguous takes for manual binding."""
+    if not paths or not tasks:
+        return {}
+    ranks: dict[int, list[tuple[str, Path]]] = {}
+    single = len(tasks) == len(paths) == 1
+    for task in tasks:
+        for path in paths:
+            rank = _match_rank(task, path, single=single)
+            if rank:
+                ranks.setdefault(rank, []).append((task.task_id, path))
+
+    matches: dict[str, Path] = {}
+    reserved_ids: set[str] = set()
+    reserved_paths: set[Path] = set()
+    for rank in sorted(ranks, reverse=True):
+        by_task: dict[str, list[Path]] = {}
+        by_path: dict[Path, list[str]] = {}
+        for tid, path in ranks[rank]:
+            if tid in reserved_ids or path in reserved_paths:
+                continue
+            by_task.setdefault(tid, []).append(path)
+            by_path.setdefault(path, []).append(tid)
+        for tid, options in by_task.items():
+            if len(options) == 1 and len(by_path[options[0]]) == 1:
+                matches[tid] = options[0]
+        # A tie must not turn into a weaker match later in the same drop.
+        reserved_ids.update(by_task)
+        reserved_paths.update(by_path)
+    return matches
+
+
+@dataclass
+class MediaImport:
+    video_count: int
+    added: list[EpisodeTask]
+    changed: set[str]
+    unmatched_srts: list[Path]
+    unmatched_scripts: list[Path]
+    subtitle_count: int
+    script_count: int
+
+
+def import_media(tasks: list[EpisodeTask], paths: list[str | Path]) -> MediaImport:
+    """Apply a single scan to the whole queue, independent of selection and drop order."""
+    videos, srts, scripts = _scan_dropped_paths(paths)
+    existing = {Path(t.video_path).resolve() for t in tasks}
+    added = [
+        EpisodeTask(uuid.uuid4().hex[:10], format_episode_label(v.stem, idx), str(v))
+        for idx, v in enumerate(videos, start=1)
+        if v.resolve() not in existing
+    ]
+    added.sort(key=lambda t: (
+        extract_episode_number(Path(t.video_path).stem) is None,
+        extract_episode_number(Path(t.video_path).stem) or 0,
+        t.episode_label,
+    ))
+    tasks.extend(added)
+    if added:
+        disambiguate_episode_labels(tasks)
+    changed: set[str] = set()
+    explicit = {Path(p).resolve() for p in paths if Path(p).is_file()}
+
+    def bind(candidates: list[Path], attribute: str) -> tuple[list[Path], int]:
+        matches = _unique_matches(tasks, candidates)
+        used: set[Path] = set()
+        for task in tasks:
+            match = matches.get(task.task_id)
+            if match is None:
+                continue
+            previous = getattr(task, attribute)
+            if previous and Path(previous).resolve() != match.resolve():
+                # Folder rescans must not replace a deliberate selection with another take.
+                if match.resolve() not in explicit and not episode_conflict(task.video_path, previous):
+                    continue
+            used.add(match)
+            if previous != str(match):
+                setattr(task, attribute, str(match))
+                changed.add(task.task_id)
+                if attribute == "srt_path":
+                    task.confirmed_srt_path = ""
+                else:
+                    task.confirmed_script_path = ""
+        return [p for p in candidates if p not in used], len(used)
+
+    unmatched_srts, srt_count = bind(srts, "srt_path")
+    unmatched_scripts, script_count = bind(scripts, "script_path")
+    changed.difference_update(t.task_id for t in added)
+    return MediaImport(len(videos), added, changed, unmatched_srts, unmatched_scripts, srt_count, script_count)
 
 
 def assign_script_files_to_tasks(tasks: list[EpisodeTask], paths: list[str | Path]) -> int:
-    """Match dropped script files/folders onto existing EpisodeTasks; return number of matched tasks."""
+    """Bind script-only drops and automatically extracted project scripts with the same rules."""
     _, _, scripts = _scan_dropped_paths(paths)
-    if not scripts or not tasks:
-        return 0
-    remaining = list(scripts)
-    matched_count = 0
-    for idx, task in enumerate(tasks):
-        anchors: list[Path] = []
-        if task.video_path:
-            anchors.append(Path(task.video_path))
-        if task.srt_path:
-            anchors.append(Path(task.srt_path))
-        if task.episode_label:
-            anchors.append(Path(task.episode_label))
-        matched = _match_candidate_for_stems(
-            anchors,
-            remaining,
-            allow_single_fallback=(len(tasks) == 1 and idx == 0),
-        )
-        if matched is not None:
-            remaining.remove(matched)
-            task.script_path = str(matched)
-            matched_count += 1
-    return matched_count
+    matches = _unique_matches(tasks, scripts)
+    for task in tasks:
+        if task.task_id in matches:
+            task.script_path = str(matches[task.task_id])
+            task.confirmed_script_path = ""
+    return len(matches)
 
 
 def pair_media_files(paths: list[str | Path]) -> tuple[list[EpisodeTask], list[str]]:
-    """Pair dropped video files (.mp4/.mov/.mkv), subtitle files (.srt), and optional scripts (.md/.txt).
-
-    Returns (tasks, unmatched_srt_paths).
-    """
-    uniq_videos, remaining_srts, remaining_scripts = _scan_dropped_paths(paths)
+    """Pair a new batch using the same matcher as late-added subtitles and scripts."""
     tasks: list[EpisodeTask] = []
-
-    single_video = len(uniq_videos) == 1
-    for idx, v in enumerate(uniq_videos, start=1):
-        matched_srt = _match_candidate_for_stems([v], remaining_srts, allow_single_fallback=single_video)
-        if matched_srt is not None:
-            remaining_srts.remove(matched_srt)
-
-        script_anchors = [v] + ([matched_srt] if matched_srt is not None else [])
-        matched_script = _match_candidate_for_stems(
-            script_anchors,
-            remaining_scripts,
-            allow_single_fallback=single_video,
-        )
-        if matched_script is not None:
-            remaining_scripts.remove(matched_script)
-
-        tasks.append(
-            EpisodeTask(
-                task_id=uuid.uuid4().hex[:10],
-                episode_label=format_episode_label(v.stem, idx),
-                video_path=str(v),
-                srt_path=str(matched_srt) if matched_srt else "",
-                script_path=str(matched_script) if matched_script else "",
-            )
-        )
-
-    # Sort tasks naturally by episode number if available
-    tasks.sort(
-        key=lambda t: (
-            0 if extract_episode_number(Path(t.video_path).stem) is not None else 1,
-            extract_episode_number(Path(t.video_path).stem) or 0,
-            t.episode_label,
-        )
-    )
-    disambiguate_episode_labels(tasks)
-
-    return tasks, [str(s) for s in remaining_srts]
+    result = import_media(tasks, paths)
+    return tasks, [str(p) for p in result.unmatched_srts]
 
 
 def disambiguate_episode_labels(tasks: list[EpisodeTask]) -> None:
@@ -244,3 +273,34 @@ def disambiguate_episode_labels(tasks: list[EpisodeTask]) -> None:
             candidate = f"{lbl}_{idx}"
         t.episode_label = candidate
         used.add(candidate)
+
+
+def plan_script_batch(tasks: list[EpisodeTask], episode_dir: Path) -> tuple[dict[str, str], list[str]]:
+    """Resolve a deliberate switch to scripts without changing any live bindings.
+
+    Only use an unambiguous episode file from this project's top level. Its
+    subdirectories can contain old revisions and alternative extractions.
+    """
+    bound: dict[str, str] = {}
+    missing: list[str] = []
+    unbound = [t for t in tasks if not t.script_path]
+    files = [
+        p for p in episode_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in {".md", ".txt"}
+        and extract_episode_number(p.stem) is not None
+    ] if unbound and episode_dir.is_dir() else []
+    matches = _unique_matches(unbound, files)
+    for task in tasks:
+        path = Path(task.script_path) if task.script_path else matches.get(task.task_id)
+        if path and not task.script_path:
+            # A generated row number or an unmatched single file is not proof of identity.
+            number = extract_episode_number(Path(task.video_path).stem)
+            if number is None or number != extract_episode_number(path.stem):
+                path = None
+        if (not path or not path.is_file()
+                or (episode_conflict(task.video_path, path)
+                    and task.confirmed_script_path != str(path))):
+            missing.append(task.episode_label)
+            continue
+        bound[task.task_id] = str(path)
+    return bound, missing

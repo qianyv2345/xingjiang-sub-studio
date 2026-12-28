@@ -33,10 +33,9 @@ from drama_studio.cache import (
 from drama_studio.config import ConfigStore, default_model_cache_dir
 from drama_studio.exporters.exporter import export_episode_outputs
 from drama_studio.media.ffmpeg_wrapper import extract_audio_to_wav, find_ffmpeg_binaries, probe_media
-from drama_studio.media.pairing import disambiguate_episode_labels, pair_media_files
+from drama_studio.media.pairing import disambiguate_episode_labels
 from drama_studio.models import (
     AlignmentConfig,
-    AnomalyType,
     AudioLevelingConfig,
     EpisodeTask,
     ExportConfig,
@@ -46,7 +45,6 @@ from drama_studio.models import (
     TaskMode,
 )
 from drama_studio.nlp.punctuation import count_english_words
-from drama_studio.nlp.srt_io import load_srt
 from drama_studio.pipeline import process_single_episode
 
 FX = Path(__file__).resolve().parent / "fixtures"
@@ -366,7 +364,9 @@ def test_stage_actions_and_script_replacement_reuse_asr_cache(tmp_path: Path) ->
 
     tpl = SubtitleTemplate.preset_portrait_9_16()
     audio_cfg = AudioLevelingConfig.from_mode("standard")
-    align_cfg = AlignmentConfig(backend="vad_fallback", language="zh")
+    # Exercise the optional spoken-word policy. The default script-first
+    # policy and its confirmation gate have separate end-to-end coverage.
+    align_cfg = AlignmentConfig(backend="vad_fallback", language="zh", script_text_policy="balanced")
     exp_cfg = ExportConfig(output_dir=str(out_dir))
 
     with (
@@ -467,13 +467,13 @@ def test_ui_bilingual_templates_mode_switching_and_stage_strip(tmp_path: Path) -
     configure_runtime_environment()
     app = QApplication.instance() or QApplication([])
     store = ConfigStore(base_dir=tmp_path / "ui_cfg")
-    win = MainWindow(store=store)
+    win = MainWindow(store=store, enable_bridge=False)
 
-    # Switch language -> English loads 26-char 2-line template, Chinese keeps 9-char 1-line separately
+    # Switch language -> English loads portrait 28-char 2-line template, Chinese keeps 9-char 1-line separately
     en_idx = win.combo_language.findData("en")
     win.combo_language.setCurrentIndex(en_idx)
     assert win.template_panel.current_template().language == "en"
-    assert win.template_panel.current_template().max_chars_per_line == 26
+    assert win.template_panel.current_template().max_chars_per_line == 28
     assert win.template_panel.current_template().max_lines == 2
 
     zh_idx = win.combo_language.findData("zh")
@@ -539,11 +539,11 @@ def test_ui_bilingual_templates_mode_switching_and_stage_strip(tmp_path: Path) -
     dlg.close()
     dlg.deleteLater()
 
-    app.removeEventFilter(win)
-    win.audio_panel.release_sources()
-    win.close()
+    from PySide6.QtCore import QEvent
+
+    assert win.close()
     win.deleteLater()
-    app.processEvents()
+    app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
 def _create_english_video_fixture(out_mp4: Path) -> bool:
@@ -645,7 +645,7 @@ def test_e2e_real_qwen3_asr_chinese_and_english_modes(tmp_path: Path) -> None:
         task=t_zh_sm,
         template=SubtitleTemplate.preset_portrait_9_16(),
         audio_cfg=AudioLevelingConfig.from_mode("standard"),
-        alignment_cfg=AlignmentConfig(backend="auto", asr_model="qwen3_asr_0.6b", language="zh"),
+        alignment_cfg=AlignmentConfig(backend="auto", asr_model="qwen3_asr_0.6b", language="zh", script_text_policy="balanced"),
         export_cfg=ExportConfig(output_dir=str(tmp_path / "out_zh_sm")),
         cache_dir=cdir,
         work_dir=work_dir,
@@ -702,7 +702,7 @@ def test_e2e_real_qwen3_asr_chinese_and_english_modes(tmp_path: Path) -> None:
         task=t_en_sm,
         template=en_tpl,
         audio_cfg=AudioLevelingConfig.from_mode("standard"),
-        alignment_cfg=AlignmentConfig(backend="auto", asr_model="qwen3_asr_0.6b", language="en"),
+        alignment_cfg=AlignmentConfig(backend="auto", asr_model="qwen3_asr_0.6b", language="en", script_text_policy="balanced"),
         export_cfg=ExportConfig(output_dir=str(tmp_path / "out_en_sm")),
         cache_dir=cdir,
         work_dir=work_dir,
@@ -734,7 +734,7 @@ def test_e2e_real_qwen3_asr_chinese_and_english_modes(tmp_path: Path) -> None:
     assert "asr" in res_en_auto.cache_hits
     _assert_cues_valid(res_en_auto.processed_cues, res_en_auto.media_info.duration_ms, en_tpl)
 
-    # Change English template (26 -> 22 chars) -> relayout hits ASR & ForcedAlign caches!
+    # Change English template (40 -> 28 chars) -> relayout hits ASR & ForcedAlign caches!
     en_tpl_narrow = SubtitleTemplate.preset_english_portrait()
     res_en_relayout = process_single_episode(
         task=t_en_auto,

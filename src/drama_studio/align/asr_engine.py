@@ -2,19 +2,20 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-import re
 from typing import Callable
 
 import numpy as np
 
+from drama_studio.align.asr_windows import build_asr_speech_windows, probe_edge_speech
 from drama_studio.align.base import ASRSegment
 from drama_studio.align.funasr_aligner import FunASRAlignerBackend
 from drama_studio.align.model_manager import is_model_cached
 from drama_studio.align.qwen_asr_backend import Qwen3ASRBackend
 from drama_studio.align.runtime import MODEL_POOL, RESOURCE_MODE, get_gpu_vram_info
 from drama_studio.audio.vad import detect_speech_segments
+from drama_studio.nlp.sentences import speech_sentences
 
 
 class MissingASRModelError(RuntimeError):
@@ -73,61 +74,6 @@ def prepare_enhanced_asr_audio(
     return boosted.astype(np.float32, copy=False)
 
 
-def build_asr_speech_windows(
-    audio_16k: np.ndarray,
-    vad_spans: list[tuple[int, int]],
-    duration_ms: int,
-    *,
-    merge_gap_ms: int = 240,
-    max_window_ms: int = 8500,
-    min_speech_ms: int = 120,
-    pad_ms: int = 120,
-) -> list[tuple[int, int]]:
-    """Merge nearby Silero VAD speech islands into bounded ASR windows without crossing long silence/BGM."""
-    if not vad_spans or len(audio_16k) == 0:
-        return []
-
-    # Noise floor estimation to drop faint non-speech clicks
-    abs_p20 = float(np.percentile(np.abs(audio_16k), 20))
-    noise_db = 20.0 * np.log10(max(1e-7, abs_p20))
-
-    filtered: list[tuple[int, int]] = []
-    for vs, ve in vad_spans:
-        if ve - vs < min_speech_ms:
-            continue
-        s_i = max(0, int(round(vs * 16.0)))
-        e_i = min(len(audio_16k), int(round(ve * 16.0)))
-        if e_i <= s_i:
-            continue
-        seg = audio_16k[s_i:e_i]
-        seg_rms_db = 20.0 * np.log10(max(1e-7, float(np.sqrt(np.mean(seg.astype(np.float64) ** 2)))))
-        if seg_rms_db < noise_db + 2.5 and seg_rms_db < -52.0:
-            continue
-        filtered.append((max(0, vs), min(duration_ms, ve)))
-
-    if not filtered:
-        return []
-
-    merged: list[tuple[int, int]] = [filtered[0]]
-    for vs, ve in filtered[1:]:
-        ps, pe = merged[-1]
-        if (vs - pe) <= merge_gap_ms and (ve - ps) <= max_window_ms:
-            merged[-1] = (ps, ve)
-        else:
-            merged.append((vs, ve))
-
-    # Apply safe non-overlapping padding
-    windows: list[tuple[int, int]] = []
-    for idx, (ws, we) in enumerate(merged):
-        prev_end = merged[idx - 1][1] if idx > 0 else 0
-        next_start = merged[idx + 1][0] if idx + 1 < len(merged) else duration_ms
-        s_pad = max(prev_end, ws - pad_ms)
-        e_pad = min(next_start, we + pad_ms)
-        if e_pad - s_pad >= min_speech_ms:
-            windows.append((s_pad, e_pad))
-    return windows
-
-
 def infer_dominant_language(segments: list[ASRSegment], fallback: str = "zh") -> str:
     if not segments:
         return fallback
@@ -143,9 +89,6 @@ def infer_dominant_language(segments: list[ASRSegment], fallback: str = "zh") ->
         elif seg.language == "zh":
             zh_score += 4
     return "en" if en_score > zh_score else "zh"
-
-
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[。？！?!])\s*|(?<=\.)\s+(?=[A-Z\"'\u4e00-\u9fff])")
 
 
 def _map_fraction_onto_active_ms(
@@ -176,28 +119,11 @@ def split_asr_segment_sentences(
     """Split a long multi-sentence ASR segment onto VAD speech intervals while preserving parent window bounds."""
     src_w_s = seg.src_win_start_ms if seg.src_win_start_ms >= 0 else seg.start_ms
     src_w_e = seg.src_win_end_ms if seg.src_win_end_ms >= 0 else seg.end_ms
-    txt = seg.text.strip()
-    if not txt:
+    parts = speech_sentences(seg.text)
+    if not parts or seg.end_ms <= seg.start_ms:
         return []
-    # Protect common English title/abbrev dots from naive sentence split
-    protected = re.sub(r"\b(Dr|Mr|Mrs|Ms|Prof|Sr|Jr|St|vs|etc|e\.g|i\.e)\.\s+", r"\1<DOT> ", txt)
-    parts = [p.replace("<DOT>", ".").strip() for p in _SENTENCE_SPLIT_RE.split(protected) if p.strip()]
-    if len(parts) <= 1:
-        if seg.src_win_start_ms < 0:
-            return [
-                ASRSegment(
-                    start_ms=seg.start_ms,
-                    end_ms=seg.end_ms,
-                    text=seg.text,
-                    language=seg.language,
-                    confidence=seg.confidence,
-                    model_used=seg.model_used,
-                    raw_char_timings=seg.raw_char_timings,
-                    src_win_start_ms=src_w_s,
-                    src_win_end_ms=src_w_e,
-                )
-            ]
-        return [seg]
+    if len(parts) == 1 or seg.end_ms - seg.start_ms < len(parts):
+        return [replace(seg, src_win_start_ms=src_w_s, src_win_end_ms=src_w_e)]
 
     active_vad: list[tuple[int, int]] = []
     if vad_spans:
@@ -207,39 +133,29 @@ def split_asr_segment_sentences(
             if ve > seg.start_ms + 30 and vs < seg.end_ms - 30
         ]
 
-    weights = [max(1, len(re.sub(r"\s+", "", p))) for p in parts]
-    total_w = max(1, sum(weights))
+    weights = [sum(c.isalnum() for c in p) for p in parts]
+    total_w = sum(weights)
     out: list[ASRSegment] = []
     cur_ms = active_vad[0][0] if active_vad else seg.start_ms
+    last_ms = active_vad[-1][1] if active_vad else seg.end_ms
+    if last_ms - cur_ms < len(parts):
+        cur_ms, last_ms = seg.start_ms, seg.end_ms
+    minimum = min(80, (last_ms - cur_ms) // len(parts))
     cum_w = 0
     for idx, (part, w) in enumerate(zip(parts, weights)):
         cum_w += w
-        if idx == len(parts) - 1:
-            end_ms = active_vad[-1][1] if active_vad else seg.end_ms
-        else:
-            mapped = _map_fraction_onto_active_ms(cum_w / total_w, active_vad, seg.start_ms, seg.end_ms)
-            end_ms = min(seg.end_ms, max(cur_ms + 100, mapped))
-        out.append(
-            ASRSegment(
-                start_ms=cur_ms,
-                end_ms=max(cur_ms + 80, end_ms),
-                text=part,
-                language=seg.language,
-                confidence=seg.confidence,
-                model_used=seg.model_used,
-                src_win_start_ms=src_w_s,
-                src_win_end_ms=src_w_e,
-            )
-        )
-        if idx + 1 < len(parts) and active_vad:
-            next_start = end_ms
+        remaining = len(parts) - idx - 1
+        limit = last_ms - remaining * minimum
+        mapped = _map_fraction_onto_active_ms(cum_w / total_w, active_vad, seg.start_ms, seg.end_ms)
+        end_ms = min(limit, max(cur_ms + minimum, mapped)) if remaining else last_ms
+        out.append(replace(seg, start_ms=cur_ms, end_ms=end_ms, text=part, raw_char_timings=[],
+                           src_win_start_ms=src_w_s, src_win_end_ms=src_w_e))
+        cur_ms = end_ms
+        if remaining:
             for vs, ve in active_vad:
                 if ve >= end_ms + 40:
-                    next_start = max(end_ms, vs)
+                    cur_ms = min(limit, max(end_ms, vs))
                     break
-            cur_ms = min(seg.end_ms - 60, next_start)
-        else:
-            cur_ms = end_ms
     return out
 
 
@@ -340,6 +256,8 @@ def run_asr_transcription(
                 eff_vad = enh_vad
 
     windows = build_asr_speech_windows(work_audio, eff_vad, duration_ms)
+    probes = probe_edge_speech(work_audio, windows, duration_ms) if enhance_quiet_speech else []
+    windows = sorted(windows + probes)
     if not windows:
         return ASRRunResult(
             segments=[],
@@ -374,6 +292,12 @@ def run_asr_transcription(
 
     split_segs: list[ASRSegment] = []
     for seg in raw_segs:
+        if (seg.start_ms, seg.end_ms) in probes:
+            # Suppress isolated grunts produced by impact sounds in weakly voiced regions.
+            if sum(c.isalnum() for c in seg.text) < 2:
+                continue
+            seg = replace(seg, confidence=min(0.55, seg.confidence))
+            warnings_out.append(f"在 {seg.start_ms / 1000:.1f} 秒附近补识别到「{seg.text[:24]}」，请试听片头或片尾。")
         split_segs.extend(split_asr_segment_sentences(seg, vad_spans=eff_vad))
 
     dom_lang = (
@@ -387,3 +311,25 @@ def run_asr_transcription(
         model_used=model_used,
         warnings=warnings_out,
     )
+
+def review_speech_windows(
+    audio_16k: np.ndarray,
+    vad_spans: list[tuple[int, int]],
+    windows: list[tuple[int, int]],
+    *,
+    cache_dir: Path,
+    model_id: str,
+    device: str,
+    enhance_quiet_speech: bool,
+    allow_vram_downgrade: bool,
+    progress_cb: Callable[[float, str], None],
+    language: str = "zh",
+) -> dict[tuple[int, int], str]:
+    """Listen to disputed fragments without priming ASR with the expected words."""
+    audio = prepare_enhanced_asr_audio(audio_16k, vad_spans) if enhance_quiet_speech else audio_16k
+    backend = Qwen3ASRBackend(model_id, cache_dir)
+    result = backend.transcribe_windows(
+        audio, windows, language_pref=language, device=device,
+        allow_vram_downgrade=allow_vram_downgrade, progress_cb=progress_cb,
+    )
+    return {(s.start_ms, s.end_ms): s.text for s in result.segments}

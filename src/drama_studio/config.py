@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
@@ -75,7 +76,7 @@ class ConfigStore:
             "theme_mode": "light",
             "xiaolu_sync_enabled": True,
             "xiaolu_auto_export_push": True,
-            "xiaolu_projects_root": "",
+            "xiaolu_projects_root": r"D:\2233bf",
             "auto_extract_on_import": True,
         }
         self.load_all()
@@ -92,33 +93,94 @@ class ConfigStore:
             SubtitleTemplate.preset_english_default(),
             SubtitleTemplate.preset_english_portrait(),
         ]
-        custom: list[SubtitleTemplate] = []
+        self._factory = {t.template_id: t for t in builtins}
+        library = deepcopy(self._factory)
         if self.templates_path.exists():
             try:
                 raw = json.loads(self.templates_path.read_text(encoding="utf-8"))
-                for item in raw:
+            except (OSError, ValueError):
+                raw = []
+            if not isinstance(raw, list):
+                raw = []
+            for item in raw:
+                try:
                     tpl = SubtitleTemplate.from_dict(item)
-                    if not tpl.is_builtin and tpl.template_id not in {b.template_id for b in builtins}:
-                        custom.append(tpl)
-            except Exception:
-                custom = []
-        self.templates = builtins + custom
+                except (TypeError, AttributeError, ValueError):
+                    continue
+                default = self._factory.get(tpl.template_id)
+                if default:
+                    if not tpl.is_builtin or (tpl.language, tpl.aspect_preset) != (default.language, default.aspect_preset):
+                        continue
+                    tpl.name = default.name
+                elif tpl.is_builtin:
+                    continue
+                library[tpl.template_id] = tpl
+        self.templates = list(library.values())
+
+    def builtin(self, language: str, aspect: str) -> SubtitleTemplate:
+        return deepcopy(next(t for t in self.templates if t.is_builtin
+                             and t.language == language and t.aspect_preset == aspect))
+
+    def for_language(self, project: ProjectConfig, language: str, aspect: str) -> SubtitleTemplate:
+        tpl = project.get_template_for_language(language)
+        if tpl.is_builtin and aspect in {"9:16", "16:9"} and tpl.aspect_preset != aspect:
+            return self.builtin(language, aspect)
+        return deepcopy(tpl)
 
     def save_templates(self) -> None:
-        custom = [t.to_dict() for t in self.templates if not t.is_builtin]
-        write_json(self.templates_path, custom)
+        write_json(self.templates_path, [
+            t.to_dict() for t in self.templates if t != self._factory.get(t.template_id)
+        ])
 
     def add_or_update_template(self, tpl: SubtitleTemplate) -> SubtitleTemplate:
-        if tpl.is_builtin:
-            tpl = tpl.clone(new_name=f"{tpl.name} (自定义)")
-        for idx, existing in enumerate(self.templates):
-            if existing.template_id == tpl.template_id:
-                self.templates[idx] = tpl
-                self.save_templates()
-                return tpl
-        self.templates.append(tpl)
-        self.save_templates()
+        tpl = deepcopy(tpl)
+        default = self._factory.get(tpl.template_id)
+        if default:
+            if not tpl.is_builtin or (tpl.language, tpl.aspect_preset) != (default.language, default.aspect_preset):
+                raise ValueError("内置模板的语言或画幅不匹配")
+            tpl.name = default.name
+        elif tpl.is_builtin:
+            raise ValueError("未知内置模板")
+        previous = self.templates
+        existing = next((t for t in previous if t.template_id == tpl.template_id), None)
+        self.templates = [tpl if t is existing else t for t in previous]
+        if existing is None:
+            self.templates.append(tpl)
+        try:
+            self.save_templates()
+        except Exception:
+            self.templates = previous
+            raise
+        if default and existing:
+            # Keep explicit project overrides separate from the shared preset.
+            for project in self.projects.values():
+                if project.active_template == existing:
+                    project.active_template = deepcopy(tpl)
+                if project.active_templates_by_lang.get(tpl.language) == existing:
+                    project.active_templates_by_lang[tpl.language] = deepcopy(tpl)
         return tpl
+
+    def _sync_builtin_defaults(self, project: ProjectConfig, *, legacy: bool = False) -> None:
+        # Only migrate snapshots of unmodified defaults. A project can have its own timing.
+        old_layouts = {"preset_16_9": (20, 1), "preset_en_default": (26, 2),
+                       "preset_en_portrait": (22, 2)}
+
+        def resolve(tpl: SubtitleTemplate) -> SubtitleTemplate:
+            default = self._factory.get(tpl.template_id)
+            if not tpl.is_builtin or not default:
+                return tpl
+            tpl.name = default.name
+            old = deepcopy(default)
+            if legacy and tpl.template_id in old_layouts:
+                old.max_chars_per_line, old.max_lines = old_layouts[tpl.template_id]
+            if tpl == default or tpl == old:
+                return self.builtin(default.language, default.aspect_preset)
+            return tpl
+
+        project.active_template = resolve(project.active_template)
+        project.active_templates_by_lang = {
+            lang: resolve(tpl) for lang, tpl in project.active_templates_by_lang.items()
+        }
 
     def delete_template(self, template_id: str) -> bool:
         target = next((t for t in self.templates if t.template_id == template_id), None)
@@ -154,6 +216,7 @@ class ConfigStore:
                 self.active_project_id = raw.get("active_project_id", "default")
                 for pid, pdata in raw.get("projects", {}).items():
                     self.projects[pid] = ProjectConfig.from_dict(pdata)
+                    self._sync_builtin_defaults(self.projects[pid], legacy="template_layout_version" not in raw)
             except Exception:
                 self.projects = {}
         if "default" not in self.projects:
@@ -161,11 +224,13 @@ class ConfigStore:
                 project_id="default",
                 project_name="默认短剧项目",
             )
+            self._sync_builtin_defaults(self.projects["default"])
         if self.active_project_id not in self.projects:
             self.active_project_id = "default"
 
     def save_projects(self) -> None:
         payload = {
+            "template_layout_version": 2,
             "active_project_id": self.active_project_id,
             "projects": {pid: proj.to_dict() for pid, proj in self.projects.items()},
         }
@@ -177,6 +242,7 @@ class ConfigStore:
     def create_project(self, name: str) -> ProjectConfig:
         pid = f"proj_{uuid.uuid4().hex[:8]}"
         proj = ProjectConfig(project_id=pid, project_name=name.strip() or "未命名项目")
+        self._sync_builtin_defaults(proj)
         self.projects[pid] = proj
         self.active_project_id = pid
         self.save_projects()

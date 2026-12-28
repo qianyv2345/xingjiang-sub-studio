@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 
 from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -21,15 +23,16 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMessageBox,
     QPlainTextEdit,
-    QPushButton,
     QRadioButton,
     QSpinBox,
     QSplitter,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from drama_studio.gui.widgets.script_review_dialog import ScriptReviewDialog
+from drama_studio.gui.widgets.studio_controls import button, label, palette
 from drama_studio.bridge.xiaolu_bridge import discover_project_workspace_and_script
 from drama_studio.config import ConfigStore
 from drama_studio.gui.theme import get_palette
@@ -41,6 +44,31 @@ from drama_studio.nlp.script_extractor import (
     export_extracted_episodes,
     extract_script_episodes,
 )
+
+
+def _preview_notices(result: ScriptExtractionResult, queue: list[int]):
+    """Keep every master-script warning, with selected episodes and missing inputs first."""
+    episodes = set(result.episodes)
+    requested = set(queue) or episodes
+    missing = sorted(requested - episodes)
+    notes = [f"剧本中没有找到第 {ep} 集，请核对集号或源文件。" for ep in missing]
+    notes.extend(result.warnings)
+    by_episode = {ep: list(data.warnings) for ep, data in result.episodes.items()}
+    current, general, other = [], [], []
+    for message in dict.fromkeys(notes):
+        numbers = [int(n) for n in re.findall(r"第\s*(\d+)\s*集", message)]
+        selected = [ep for ep in numbers if ep in requested]
+        for ep in selected:
+            if ep in by_episode and message not in by_episode[ep]:
+                by_episode[ep].append(message)
+        if selected:
+            target = next((ep for ep in selected if ep in episodes), None)
+            current.append((message, target))
+        elif not numbers:
+            general.append((message, None))
+        else:
+            other.append((message, None))
+    return by_episode, current, general, other
 
 
 class ScriptExtractDialog(QDialog):
@@ -60,8 +88,8 @@ class ScriptExtractDialog(QDialog):
         self.exported_paths: dict[int, Path] = {}
         self.apply_binding_requested: bool = False
 
-        self.setWindowTitle(f"全剧剧本库与分集提取 · {self.proj.project_name}")
-        self.resize(1040, 660)
+        self.setWindowTitle(f"全剧拆稿 · {self.proj.project_name}")
+        self.resize(1060, 690)
         self.setMinimumSize(860, 540)
 
         self._queue_episodes = sorted(
@@ -79,7 +107,7 @@ class ScriptExtractDialog(QDialog):
         self._timer = QTimer(self)
         self._timer.setInterval(70)
         self._timer.timeout.connect(self._poll_preview)
-        self.finished.connect(lambda _: self._pool.shutdown(wait=False, cancel_futures=True))
+        self.finished.connect(self._finish_preview)
         self._build_ui()
         pal = get_palette(self.store.preferences.get("theme_mode", "light"))
         apply_win11_dwm_chrome(
@@ -92,13 +120,27 @@ class ScriptExtractDialog(QDialog):
         )
         self._bootstrap_initial_script()
 
+    def _finish_preview(self, *_args):
+        self._timer.stop()
+        self._generation += 1
+        self._pool.shutdown(wait=False, cancel_futures=True)
+
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)
         root.setSpacing(10)
 
+        heading = QHBoxLayout()
+        heading.addWidget(label("全剧拆稿", "PageTitle"))
+        heading.addWidget(label(self.proj.project_name, "QuietChip"))
+        heading.addStretch()
+        self.refresh_button = button("刷新预览", "refresh", style="Slim")
+        self.refresh_button.clicked.connect(self._run_preview)
+        heading.addWidget(self.refresh_button)
+        root.addLayout(heading)
+
         info_card = QFrame()
-        info_card.setObjectName("card")
+        info_card.setObjectName("Panel")
         form = QFormLayout(info_card)
         form.setContentsMargins(14, 12, 14, 12)
         form.setSpacing(8)
@@ -108,21 +150,22 @@ class ScriptExtractDialog(QDialog):
         script_row.setSpacing(6)
         self.edit_script = QLineEdit()
         self.edit_script.setReadOnly(True)
-        self.edit_script.setPlaceholderText("尚未绑定本项目主剧本 (.docx/.md/.txt)，点击右侧导入并永久保存...")
-        btn_pick_script = QPushButton("选择/更换剧本 (.docx)")
+        self.edit_script.setPlaceholderText("选择 Word、PDF、Fountain 或文本剧本")
+        self.edit_script.textChanged.connect(self.edit_script.setToolTip)
+        btn_pick_script = button("选择剧本", "folder", style="Slim")
         btn_pick_script.clicked.connect(self._browse_and_save_script)
-        btn_auto_find = QPushButton("从项目目录查找")
+        btn_auto_find = button("从项目查找", "search", style="Slim")
         btn_auto_find.clicked.connect(self._auto_discover_script)
         script_row.addWidget(self.edit_script, 1)
         script_row.addWidget(btn_pick_script)
         script_row.addWidget(btn_auto_find)
-        form.addRow("当前项目主剧本:", script_row)
+        form.addRow("项目剧本", script_row)
 
         # Row 2: extraction language + output dir
         opt_row = QHBoxLayout()
         opt_row.setSpacing(10)
         self.combo_lang = ThemedComboBox()
-        self.combo_lang.addItem("自动识别 (国内取中文 / 海外仅英文)", "auto")
+        self.combo_lang.addItem("自动选择对白语言", "auto")
         self.combo_lang.addItem("仅提取中文对白", "zh")
         self.combo_lang.addItem("仅提取英文对白 (海外剧本)", "en")
         lang_idx = self.combo_lang.findData(self.proj.script_extract_lang or "auto")
@@ -130,14 +173,17 @@ class ScriptExtractDialog(QDialog):
         self.combo_lang.currentIndexChanged.connect(self._on_options_changed)
 
         self.edit_out_dir = QLineEdit(str(self.store.project_episodes_dir(self.proj.project_id)))
-        btn_out_dir = QPushButton("浏览...")
+        self.combo_lang.setToolTip("自动模式下，中文剧本提取中文，海外双语剧本提取英文。")
+        self.edit_out_dir.setToolTip(self.edit_out_dir.text())
+        self.edit_out_dir.textChanged.connect(self.edit_out_dir.setToolTip)
+        btn_out_dir = button("选择", "folder", style="Slim")
         btn_out_dir.clicked.connect(self._browse_out_dir)
 
         opt_row.addWidget(self.combo_lang)
-        opt_row.addWidget(QLabel("输出目录:"))
+        opt_row.addWidget(QLabel("输出目录"))
         opt_row.addWidget(self.edit_out_dir, 1)
         opt_row.addWidget(btn_out_dir)
-        form.addRow("提取模式与目录:", opt_row)
+        form.addRow("提取语言", opt_row)
 
         # Row 3: episode range mode
         range_row = QHBoxLayout()
@@ -146,17 +192,13 @@ class ScriptExtractDialog(QDialog):
 
         self.rb_queue = QRadioButton()
         if self._queue_episodes:
-            preview_txt = (
-                f"第{self._queue_episodes[0]}~{self._queue_episodes[-1]}集"
-                if len(self._queue_episodes) > 1
-                else f"第{self._queue_episodes[0]}集"
-            )
-            self.rb_queue.setText(f"仅当前队列所需 ({preview_txt}, 共{len(self._queue_episodes)}集)")
+            self.rb_queue.setText(f"当前队列（{len(self._queue_episodes)} 集）")
+            self.rb_queue.setToolTip("、".join(f"第 {ep} 集" for ep in self._queue_episodes))
         else:
-            self.rb_queue.setText("仅当前队列所需 (暂无视频)")
+            self.rb_queue.setText("当前队列（无视频）")
             self.rb_queue.setEnabled(False)
 
-        self.rb_range = QRadioButton("指定集数范围:")
+        self.rb_range = QRadioButton("指定范围")
         self.spin_from = QSpinBox()
         self.spin_from.setRange(1, 9999)
         self.spin_from.setValue(self._queue_episodes[0] if self._queue_episodes else 1)
@@ -179,13 +221,9 @@ class ScriptExtractDialog(QDialog):
         else:
             self.rb_range.setChecked(True)
 
-        for rb in (self.rb_queue, self.rb_range, self.rb_all):
-            rb.toggled.connect(self._on_range_mode_changed)
+        self.mode_group.buttonToggled.connect(lambda _, checked: checked and self._on_range_mode_changed())
         self.spin_from.valueChanged.connect(self._on_options_changed)
         self.spin_to.valueChanged.connect(self._on_options_changed)
-
-        btn_refresh = QPushButton("刷新预览")
-        btn_refresh.clicked.connect(self._run_preview)
 
         range_row.addWidget(self.rb_queue)
         range_row.addWidget(self.rb_range)
@@ -193,8 +231,7 @@ class ScriptExtractDialog(QDialog):
         range_row.addWidget(self.spin_to)
         range_row.addWidget(self.rb_all)
         range_row.addStretch(1)
-        range_row.addWidget(btn_refresh)
-        form.addRow("提取集数范围:", range_row)
+        form.addRow("剧集范围", range_row)
 
         options = QHBoxLayout()
         self.voice_boxes = {}
@@ -204,53 +241,113 @@ class ScriptExtractDialog(QDialog):
             box.toggled.connect(self._on_options_changed)
             self.voice_boxes[key] = box
             options.addWidget(box)
-        self.review_button = QPushButton("原文对照与校订")
+        options.addStretch(1)
+        self.review_button = button("原文对照与校订", "edit", style="Slim")
         self.review_button.clicked.connect(self._open_review)
-        options.addWidget(self.review_button)
-        form.addRow("提取声音类型", options)
+        form.addRow("保留声音", options)
         root.addWidget(info_card)
 
-        self.lbl_summary = QLabel("请选择或导入全剧剧本 (.docx)，同一项目下次打开会自动记忆。")
-        self.lbl_summary.setWordWrap(True)
-        root.addWidget(self.lbl_summary)
+        summary_row = QHBoxLayout()
+        self.lbl_summary = label("选择全剧剧本后可预览分集文稿。", "SectionTitle", flexible=True)
+        summary_row.addWidget(self.lbl_summary, 1)
+        self.notices_button = button("全部提示", "list", "查看当前范围和其他剧集的质检提示", style="Slim")
+        self.notices_button.setCheckable(True)
+        self.notices_button.toggled.connect(self._toggle_notices)
+        self.notices_button.hide()
+        summary_row.addWidget(self.notices_button)
+        summary_row.addWidget(self.review_button)
+        root.addLayout(summary_row)
 
+        self.preview_pages = QStackedWidget()
         splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(2)
         self.ep_list = QListWidget()
-        self.ep_list.setMinimumWidth(230)
+        self.ep_list.setObjectName("Jobs")
+        self.ep_list.setMinimumWidth(194)
+        self.ep_list.setMaximumWidth(360)
+        self.ep_list.setAccessibleName("分集文稿")
         self.ep_list.currentRowChanged.connect(self._on_episode_row_changed)
-
         self.preview_edit = QPlainTextEdit()
+        self.preview_edit.setObjectName("ScriptPreview")
+        self.preview_edit.setAccessibleName("分集文稿预览")
         self.preview_edit.setReadOnly(True)
-        self.preview_edit.setPlaceholderText("此处预览清理后的纯净台词（已去除说话人、△动作、纯标点与舞台提示）...")
-
+        self.preview_edit.setPlaceholderText("选中剧集即可查看对白。需要修改时，请打开「原文对照与校订」。")
         splitter.addWidget(self.ep_list)
         splitter.addWidget(self.preview_edit)
-        splitter.setStretchFactor(0, 2)
-        splitter.setStretchFactor(1, 5)
-        root.addWidget(splitter, 1)
+        splitter.setSizes([242, 746])
+        self.preview_pages.addWidget(splitter)
+        self.notice_list = QListWidget()
+        self.notice_list.setObjectName("Jobs")
+        self.notice_list.setAccessibleName("剧本质检提示")
+        self.notice_list.setWordWrap(True)
+        self.notice_list.itemClicked.connect(self._open_notice)
+        self.notice_list.itemActivated.connect(self._open_notice)
+        self.preview_pages.addWidget(self.notice_list)
+        root.addWidget(self.preview_pages, 1)
 
-        self.lbl_warnings = QLabel("")
+        self.lbl_warnings = label("", "WarningBanner")
         self.lbl_warnings.setWordWrap(True)
-        self.lbl_warnings.setVisible(False)
+        self.lbl_warnings.hide()
         root.addWidget(self.lbl_warnings)
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
-        btn_row.addStretch(1)
-        self.btn_export_only = QPushButton("仅导出 .md 文件")
+        self.lbl_count = label("等待载入剧本", "MutedLabel", flexible=True)
+        btn_row.addWidget(self.lbl_count, 1)
+        self.btn_export_only = button("导出文稿", "export", "每集导出一份 Markdown 文稿", style="Outline")
         self.btn_export_only.clicked.connect(lambda: self._execute_export(bind_to_tasks=False))
-        self.btn_export_bind = QPushButton("提取并自动配对到当前队列")
-        self.btn_export_bind.setObjectName("primaryButton")
-        self.btn_export_bind.setEnabled(bool(self.tasks))
+        self.btn_export_bind = button("提取并配对", "link", "导出文稿并按集号绑定到当前队列",
+                                      style="PrimaryButton", tone="white")
         self.btn_export_bind.clicked.connect(lambda: self._execute_export(bind_to_tasks=True))
-        btn_close = QPushButton("关闭")
+        btn_close = button("关闭", style="Slim")
         btn_close.clicked.connect(self.reject)
+        btn_row.addWidget(btn_close)
         btn_row.addWidget(self.btn_export_only)
         btn_row.addWidget(self.btn_export_bind)
-        btn_row.addWidget(btn_close)
         root.addLayout(btn_row)
+        self._notice_summary = ""
+        self._episode_notices = {}
+        self._set_actions_ready(False)
 
         self._on_range_mode_changed()
+
+    def _set_actions_ready(self, ready):
+        self.btn_export_only.setEnabled(ready)
+        self.btn_export_bind.setEnabled(ready and bool(self.tasks))
+        self.review_button.setEnabled(ready and self.ep_list.currentRow() >= 0)
+
+    def _toggle_notices(self, opened: bool) -> None:
+        self.preview_pages.setCurrentIndex(1 if opened else 0)
+        self.notices_button.setText("返回文稿" if opened else f"全部提示  {self.notice_list.count()}")
+        self.review_button.setVisible(not opened)
+        if opened:
+            self.lbl_warnings.setText("选择「本批」提示可定位到相应剧集。其他集的提示不会改变本次提取范围。")
+            self.lbl_warnings.show()
+        else:
+            self._show_notice()
+
+    def _open_notice(self, item):
+        episode = item.data(Qt.ItemDataRole.UserRole)
+        if episode is None:
+            self.lbl_warnings.setText(item.text())
+            return
+        for i in range(self.ep_list.count()):
+            if self.ep_list.item(i).data(Qt.ItemDataRole.UserRole) == episode:
+                self.ep_list.setCurrentRow(i)
+                self.notices_button.setChecked(False)
+                self.ep_list.setFocus()
+                return
+
+    def _show_notice(self, ep=None):
+        if ep is None and self.ep_list.currentItem():
+            ep = self.ep_list.currentItem().data(Qt.ItemDataRole.UserRole)
+        notes = self._episode_notices.get(ep, [])
+        message = notes[0] if notes else self._notice_summary
+        if len(notes) > 1:
+            message += f"   本集共 {len(notes)} 条提示。"
+        self.lbl_warnings.setText(message)
+        self.lbl_warnings.setVisible(bool(message))
 
     def _on_range_mode_changed(self) -> None:
         is_range = self.rb_range.isChecked()
@@ -271,7 +368,7 @@ class ScriptExtractDialog(QDialog):
         elif saved and Path(saved).is_file():
             chosen = saved
         else:
-            root_hint = str(self.store.preferences.get("xiaolu_projects_root", ""))
+            root_hint = str(self.store.preferences.get("xiaolu_projects_root", r"D:\2233bf"))
             ws, found = discover_project_workspace_and_script(
                 self.proj.resolve_project_name or self.proj.project_name,
                 projects_root=root_hint,
@@ -298,14 +395,14 @@ class ScriptExtractDialog(QDialog):
         if not path:
             return
         try:
-            persisted = self.store.save_project_master_script(self.proj.project_id, path)
+            self.store.save_project_master_script(self.proj.project_id, path)
             self.edit_script.setText(self.store.current_master_script(self.proj))
             self._run_preview(initial=True)
         except Exception as exc:
             QMessageBox.warning(self, "保存剧本失败", str(exc))
 
     def _auto_discover_script(self) -> None:
-        root_hint = str(self.store.preferences.get("xiaolu_projects_root", ""))
+        root_hint = str(self.store.preferences.get("xiaolu_projects_root", r"D:\2233bf"))
         ws, found = discover_project_workspace_and_script(
             self.proj.resolve_project_name or self.proj.project_name,
             projects_root=root_hint,
@@ -318,7 +415,7 @@ class ScriptExtractDialog(QDialog):
                 f"未在「{ws or root_hint}」找到匹配的 .docx 剧本文件，请点击「选择/更换剧本」手动导入。",
             )
             return
-        persisted = self.store.save_project_master_script(self.proj.project_id, found)
+        self.store.save_project_master_script(self.proj.project_id, found)
         self.edit_script.setText(self.store.current_master_script(self.proj))
         self._run_preview(initial=True)
 
@@ -331,6 +428,13 @@ class ScriptExtractDialog(QDialog):
         script_path = self.edit_script.text().strip()
         self._generation += 1
         self._last_result = None
+        self._set_actions_ready(False)
+        self._episode_notices = {}
+        self._notice_summary = ""
+        self.notices_button.setChecked(False)
+        self.notices_button.hide()
+        self.notice_list.clear()
+        self.lbl_count.setText("等待预览")
         self.ep_list.clear()
         self.preview_edit.clear()
         self.lbl_warnings.hide()
@@ -403,37 +507,43 @@ class ScriptExtractDialog(QDialog):
         self.ep_list.clear()
         self.preview_edit.clear()
 
-        fmt_label = {"domestic": "国内中文剧本", "bilingual": "海外双语(已过滤中文)", "english": "纯英文剧本"}.get(
-            res.detected_format, res.detected_format
-        )
-        lang_label = "英文 (English)" if res.output_language == "en" else "中文"
-        avail_span = (
-            f"第{res.available_episodes[0]}~{res.available_episodes[-1]}集 (共{len(res.available_episodes)}集)"
-            if res.available_episodes
-            else "0集"
-        )
-        self.lbl_summary.setText(
-            f"已持久化保存于当前项目 · 剧本覆盖 {avail_span} · 类型：{fmt_label} · 输出语言：{lang_label} · 本次待提取 {len(res.episodes)} 集"
-        )
+        language = "英文" if res.output_language == "en" else "中文"
+        total_lines = sum(len(ep.lines) for ep in res.episodes.values())
+        self.lbl_summary.setText(f"分集文稿    {len(res.episodes)} 集  ·  {total_lines} 句")
+        self.lbl_count.setText(f"剧本共 {len(res.available_episodes)} 集   ·   {language}对白   ·   每集一个 .md 文件")
+        self.lbl_count.setToolTip(self.lbl_count.text())
 
-        for ep in sorted(res.episodes.keys()):
-            ep_obj = res.episodes[ep]
-            warn_prefix = "⚠ " if ep_obj.warnings else ""
-            item = QListWidgetItem(f"{warn_prefix}第{ep}集  ({len(ep_obj.lines)} 句)")
+        queue = self._queue_episodes if self.rb_queue.isChecked() else []
+        self._episode_notices, current, general, other = _preview_notices(res, queue)
+        self.notice_list.clear()
+        for group, notes in (("本批", current), ("全剧", general), ("其他集", other)):
+            for message, episode in notes:
+                item = QListWidgetItem(f"{group}    {message}")
+                item.setToolTip(message)
+                if episode is not None:
+                    item.setData(Qt.ItemDataRole.UserRole, episode)
+                    item.setForeground(QColor(palette().warn_text))
+                self.notice_list.addItem(item)
+        self.notices_button.setVisible(bool(self.notice_list.count()))
+        self.notices_button.setText(f"全部提示  {self.notice_list.count()}")
+        relevant = current + general
+        self._notice_summary = f"本批相关 {len(relevant)} 条提示   ·   {relevant[0][0]}" if relevant else ""
+
+        for ep, entry in sorted(res.episodes.items()):
+            notes = self._episode_notices.get(ep)
+            item = QListWidgetItem(f"第 {ep} 集     {len(entry.lines)} 句" + ("     需复核" if notes else ""))
             item.setData(Qt.ItemDataRole.UserRole, ep)
+            if notes:
+                item.setToolTip("\n".join(notes))
+                item.setForeground(QColor(palette().warn_text))
             self.ep_list.addItem(item)
 
-        if self.ep_list.count() > 0:
+        if self.ep_list.count():
             self.ep_list.setCurrentRow(0)
-
-        if res.warnings:
-            shown = res.warnings[:6]
-            more = f"\n…另有 {len(res.warnings) - 6} 条提示" if len(res.warnings) > 6 else ""
-            self.lbl_warnings.setText("质检提示：\n" + "\n".join(f"• {w}" for w in shown) + more)
-            self.lbl_warnings.setVisible(True)
         else:
-            self.lbl_warnings.setVisible(False)
-
+            self.lbl_summary.setText("在所选范围内没有找到可提取的剧集")
+            self._show_notice()
+        self._set_actions_ready(bool(res.episodes))
         self._restore_review_selection()
 
     def _on_episode_row_changed(self, row: int) -> None:
@@ -446,6 +556,7 @@ class ScriptExtractDialog(QDialog):
             self.preview_edit.clear()
             return
         self.preview_edit.setPlainText(ep_obj.markdown_text)
+        self._show_notice(ep)
 
     def _open_review(self):
         item = self.ep_list.currentItem()
@@ -453,7 +564,9 @@ class ScriptExtractDialog(QDialog):
             return
         ep = self._last_result.episodes[item.data(Qt.ItemDataRole.UserRole)]
         excluded = [k for k, box in self.voice_boxes.items() if not box.isChecked()]
-        ScriptReviewDialog(self._last_result, ep, self.store.project_scripts_dir(self.proj.project_id), excluded, self).exec()
+        review = ScriptReviewDialog(self._last_result, ep, self.store.project_scripts_dir(self.proj.project_id), excluded, self)
+        review.exec()
+        review.deleteLater()
         selected_ep = ep.episode
         self._run_preview()
         # The asynchronous completion restores the same episode after a large document reload.

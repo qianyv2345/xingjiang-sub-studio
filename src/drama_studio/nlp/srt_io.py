@@ -72,9 +72,14 @@ def normalize_cues_for_resolve(
     *,
     min_gap_ms: int = 1,
     min_duration_ms: int = 80,
+    preserve_order: bool = False,
 ) -> list[SubtitleCue]:
-    """Ensure strictly monotonic, non-overlapping cues safe for DaVinci Resolve Studio 20."""
-    ordered = sorted(cues, key=lambda c: (c.start_ms, c.end_ms))
+    """Resolve timing collisions without permuting dialogue from an ordered text source.
+
+    Free timeline edits can still ask for chronological sorting. Alignment estimates
+    are noisy, so segmentation must instead treat the transcript order as authoritative.
+    """
+    ordered = cues if preserve_order else sorted(cues, key=lambda c: (c.start_ms, c.end_ms))
     result: list[SubtitleCue] = []
 
     for cue in ordered:

@@ -4,31 +4,33 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QFileDialog,
     QFrame,
-    QGridLayout,
     QHBoxLayout,
     QHeaderView,
-    QLabel,
-    QPushButton,
+    QLineEdit,
+    QMenu,
+    QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
+from drama_studio.batch import task_status_label
 from drama_studio.gui.theme import get_palette
-from drama_studio.gui.widgets.glass_card import GlassCard
+from drama_studio.gui.widgets.episode_list import EpisodeDelegate, EpisodeThumbnails
+from drama_studio.gui.widgets.studio_controls import button, icon, label, menu_button, rule, set_role
 from drama_studio.gui.widgets.themed_controls import ThemedComboBox
 from drama_studio.models import EpisodeTask, MediaInfo, TaskMode
 
 
 class DropZoneFrame(QFrame):
-    """Glassmorphism drag-and-drop target accepting video, SRT, dialogue scripts, and folders."""
+    """Accept local movies, SRTs, scripts and folders."""
 
     filesDropped = Signal(list)
 
@@ -44,41 +46,23 @@ class DropZoneFrame(QFrame):
         lay.setContentsMargins(10, 8, 10, 8)
         lay.setSpacing(4)
 
-        self.icon_lbl = QLabel("✦  拖拽粗剪视频、文稿与可选 SRT 到此处  ✦")
+        self.icon_lbl = label("剧集列表为空", "SectionTitle")
         self.icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-
-        self.sub_lbl = QLabel("支持 MP4 / MOV / MKV 等常见格式 · 可选 .txt/.md 文稿与 .srt 字幕")
+        self.sub_lbl = label("拖入文件或文件夹")
         self.sub_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.sub_lbl.setWordWrap(True)
-
         lay.addWidget(self.icon_lbl)
         lay.addWidget(self.sub_lbl)
         self.set_theme("light")
 
     def set_theme(self, mode: str) -> None:
         self._theme_mode = mode
-        pal = get_palette(mode)
-        self.icon_lbl.setStyleSheet(
-            f"font-size: 13px; font-weight: 700; color: {pal.accent}; background: transparent;"
-        )
-        self.sub_lbl.setStyleSheet(
-            f"font-size: 11px; color: {pal.muted}; background: transparent;"
-        )
         self._set_hover(self._hovered)
 
     def _set_hover(self, hovered: bool) -> None:
         self._hovered = hovered
         pal = get_palette(self._theme_mode)
-        if hovered:
-            self.setStyleSheet(
-                f"DropZoneFrame {{ background-color: {pal.selection}; "
-                f"border: 1.5px dashed {pal.accent}; border-radius: 10px; }}"
-            )
-        else:
-            self.setStyleSheet(
-                f"DropZoneFrame {{ background-color: {pal.glass_surface_alt}; "
-                f"border: 1.5px dashed {pal.glass_border}; border-radius: 10px; }}"
-            )
+        self.setStyleSheet(f"DropZoneFrame {{ background: {pal.selection if hovered else pal.surface}; }}")
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
         if event.mimeData().hasUrls():
@@ -99,10 +83,11 @@ class DropZoneFrame(QFrame):
             event.acceptProposedAction()
 
 
-class ImportBatchPanel(QWidget):
-    """Left glass panel managing Stage 1: multi-episode import, mode switching, and FFprobe details."""
+class ImportBatchPanel(QFrame):
+    """Episode library, source bindings and actions for the selected row."""
 
     filesImported = Signal(list)
+    retryFailed = Signal()
     episodeSelected = Signal(str)
     audioTrackChanged = Signal(str, int)
     srtBound = Signal(str, str)
@@ -113,8 +98,12 @@ class ImportBatchPanel(QWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setObjectName("TransparentContainer")
+        self.setObjectName("Library")
+        self._busy = False
+        self._filter = "all"
         self._tasks: list[EpisodeTask] = []
+        self._rows: dict[str, int] = {}
+        self._details_choice: bool | None = None
         self._current_task_id: str = ""
         self._loading_tracks = False
         self._loading_mode = False
@@ -124,117 +113,270 @@ class ImportBatchPanel(QWidget):
     def _build_ui(self) -> None:
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(8)
-
-        # Card 1: Dropzone & Import Buttons
-        imp_card = GlassCard("① 素材导入", badge="无需手动导WAV")
-        imp_card.body().addWidget(self._make_dropzone())
-
-        grid = QGridLayout()
-        grid.setSpacing(5)
-        self.btn_add_files = QPushButton("导入视频/文稿/SRT")
-        self.btn_add_folder = QPushButton("导入剧集文件夹")
-        self.btn_bind_script = QPushButton("绑定/切换文稿")
-        self.btn_bind_srt = QPushButton("绑定/切换 SRT")
-        self.btn_extract_script = QPushButton("全剧剧本/拆集")
-        self.btn_remove = QPushButton("移除选中剧集")
-        for b in (
-            self.btn_add_files,
-            self.btn_add_folder,
-            self.btn_bind_script,
-            self.btn_bind_srt,
-            self.btn_extract_script,
-            self.btn_remove,
-        ):
-            b.setMinimumWidth(0)
-        grid.addWidget(self.btn_add_files, 0, 0)
-        grid.addWidget(self.btn_add_folder, 0, 1)
-        grid.addWidget(self.btn_bind_script, 1, 0)
-        grid.addWidget(self.btn_bind_srt, 1, 1)
-        grid.addWidget(self.btn_extract_script, 2, 0)
-        grid.addWidget(self.btn_remove, 2, 1)
-        imp_card.body().addLayout(grid)
-        lay.addWidget(imp_card)
-
+        lay.setSpacing(0)
+        title = QHBoxLayout()
+        title.setContentsMargins(14, 8, 10, 8)
+        title.setSpacing(5)
+        title.addWidget(label("剧集", "PageTitle"))
+        self.queue_summary = label("0", "QuietChip")
+        title.addWidget(self.queue_summary)
+        title.addStretch()
+        self.btn_add_files = button("导入", "add", "添加视频、文稿或 SRT", style="SoftAction",
+                                    size=16, tone="accent")
+        self.btn_add_folder = button("", "folder", "导入剧集文件夹")
         self.btn_add_files.clicked.connect(self._browse_files)
         self.btn_add_folder.clicked.connect(self._browse_folder)
-        self.btn_bind_srt.clicked.connect(self._browse_srt_for_selected)
-        self.btn_bind_script.clicked.connect(self._browse_script_for_selected)
-        self.btn_extract_script.clicked.connect(self.extractScriptRequested.emit)
-        self.btn_remove.clicked.connect(self._remove_selected)
+        title.addWidget(self.btn_add_files)
+        title.addWidget(self.btn_add_folder)
+        lay.addLayout(title)
 
-        # Card 2: Batch Queue Table
-        queue_card = GlassCard("剧集任务队列", badge="自动判定模式")
+        self.filters = QWidget()
+        filter_row = QHBoxLayout(self.filters)
+        filter_row.setContentsMargins(12, 3, 10, 6)
+        filter_row.setSpacing(5)
+        self.search = QLineEdit()
+        self.search.setObjectName("Search")
+        self.search.setPlaceholderText("搜索剧集或文件名")
+        self.search.setAccessibleName("搜索剧集或文件名")
+        self.search.setClearButtonEnabled(True)
+        self._loupe = self.search.addAction(icon("search", size=15), QLineEdit.ActionPosition.LeadingPosition)
+        self.search.textChanged.connect(self._filter_rows)
+        self.search.returnPressed.connect(self._select_match)
+        self.btn_filter = menu_button("", "filter", "按处理状态筛选剧集")
+        self.filter_menu = QMenu(self.btn_filter)
+        self.filter_actions = {}
+        for key, name in (("all", "全部剧集"), ("pending", "未处理"), ("waiting", "待确认"),
+                          ("review", "需复核"), ("failed", "处理失败"), ("done", "已完成")):
+            act = self.filter_menu.addAction(name)
+            act.setCheckable(True)
+            act.triggered.connect(lambda _checked, status=key: self._set_filter(status))
+            self.filter_actions[key] = act
+        self.filter_actions["all"].setChecked(True)
+        self.btn_filter.setMenu(self.filter_menu)
+        filter_row.addWidget(self.search, 1)
+        filter_row.addWidget(self.btn_filter)
+        lay.addWidget(self.filters)
+        self.filter_info = button("", "", "点击清除筛选", style="Link")
+        self.filter_info.setMinimumSize(0, 26)
+        self.filter_info.setMaximumSize(16777215, 26)
+        self.filter_info.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.filter_info.clicked.connect(self._clear_filters)
+        self.filter_info.hide()
+        lay.addWidget(self.filter_info)
+        lay.addWidget(self._make_dropzone(), 1)
+
         self.table = QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(["集数", "视频", "模式 / 素材", "状态"])
+        self.table.setObjectName("Episodes")
+        self.table.setAccessibleName("项目剧集")
+        self.table.setHorizontalHeaderLabels(["剧集", "视频", "字幕 / 文稿", "状态"])
+        self.table.setMinimumHeight(82)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.setAlternatingRowColors(True)
+        self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.table.setShowGrid(False)
-        self.table.verticalHeader().setVisible(False)
-        hdr = self.table.horizontalHeader()
-        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.setMouseTracking(True)
+        self.table.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.table.verticalHeader().hide()
+        self.table.verticalHeader().setDefaultSectionSize(65)
+        self.table.horizontalHeader().hide()
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for col in (1, 2, 3):
+            self.table.setColumnHidden(col, True)
+        self.thumbnails = EpisodeThumbnails(self.table)
+        self.table.setItemDelegateForColumn(0, EpisodeDelegate(self.table, self.thumbnails))
         self.table.itemSelectionChanged.connect(self._on_selection_changed)
-        queue_card.body().addWidget(self.table, 1)
-        lay.addWidget(queue_card, 1)
+        lay.addWidget(self.table, 1)
 
-        # Card 3: Mode Selector + Video Info & Multi-track Inspector
-        info_card = GlassCard("任务模式与媒体参数")
+        self.failure_bar = QWidget()
+        actions = QHBoxLayout(self.failure_bar)
+        actions.setContentsMargins(9, 3, 9, 5)
+        actions.setSpacing(4)
+        self.btn_next_confirmation = button("待确认", "", "定位下一集待确认文稿", style="Slim")
+        self.btn_next_confirmation.clicked.connect(lambda: self._select_next_failure(waiting=True))
+        self.btn_next_failure = button("定位失败", "", "定位下一集失败任务", style="Slim")
+        self.btn_next_failure.clicked.connect(self._select_next_failure)
+        self.btn_retry_failed = button("重试失败", "", "只重试处理失败的剧集", style="Slim")
+        self.btn_retry_failed.clicked.connect(self.retryFailed.emit)
+        for item in (self.btn_next_confirmation, self.btn_next_failure, self.btn_retry_failed):
+            actions.addWidget(item, 1)
+        lay.addWidget(self.failure_bar)
+        self.error_detail = label("", "WarningBanner")
+        self.error_detail.setWordWrap(True)
+        self.error_detail.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.error_detail.hide()
+        lay.addWidget(self.error_detail)
 
-        mode_row = QHBoxLayout()
-        mode_row.addWidget(QLabel("处理模式:"))
+        self.tools = QWidget()
+        quick = QHBoxLayout(self.tools)
+        quick.setContentsMargins(9, 7, 9, 9)
+        quick.setSpacing(2)
+        self.btn_extract_script = button("全剧拆稿", "file", "导入或管理全剧剧本，拆分每集文稿", size=15)
+        self.btn_extract_script.clicked.connect(self.extractScriptRequested.emit)
+        self.btn_batch_mode = button("整批匹配", "list", "检查每集文稿，整批切换至文稿匹配", size=15)
+        quick.addWidget(self.btn_extract_script, 1)
+        quick.addWidget(self.btn_batch_mode, 1)
+        lay.addWidget(self.tools)
+        lay.addWidget(rule())
+        self.binding = QWidget()
+        body = QVBoxLayout(self.binding)
+        body.setContentsMargins(13, 8, 12, 12)
+        body.setSpacing(5)
+        info_row = QHBoxLayout()
+        info_row.setSpacing(3)
+        self.episode_title = label("本集素材", "SectionTitle", flexible=True)
+        info_row.addWidget(self.episode_title, 1)
+        self.btn_details = button("详情", "down", "查看分辨率、编码、音轨和绑定状态", size=14)
+        self.btn_details.setCheckable(True)
+        self.btn_details.clicked.connect(self._choose_details)
+        self.btn_remove = button("", "delete", "从队列移除本集，保留原始文件", size=16, tone="muted")
+        self.btn_remove.clicked.connect(self._remove_selected)
+        info_row.addWidget(self.btn_details)
+        info_row.addWidget(self.btn_remove)
+        body.addLayout(info_row)
         self.combo_task_mode = ThemedComboBox()
-        self.combo_task_mode.addItem("自动识别 (按导入文件)", TaskMode.AUTO.value)
-        self.combo_task_mode.addItem("文稿匹配 (视频+剧本文稿)", TaskMode.SCRIPT_MATCH.value)
-        self.combo_task_mode.addItem("自动生成字幕 (仅视频)", TaskMode.ASR_GENERATE.value)
-        self.combo_task_mode.addItem("修正已有 SRT (视频+SRT)", TaskMode.SRT_FIX.value)
+        self.combo_task_mode.setAccessibleName("本集处理模式")
+        self.combo_task_mode.addItem("自动选择", TaskMode.AUTO.value)
+        self.combo_task_mode.addItem("文稿匹配", TaskMode.SCRIPT_MATCH.value)
+        self.combo_task_mode.addItem("仅视频识别", TaskMode.ASR_GENERATE.value)
+        self.combo_task_mode.addItem("修正已有 SRT", TaskMode.SRT_FIX.value)
         self.combo_task_mode.currentIndexChanged.connect(self._on_mode_changed)
+        self.combo_task_mode.setToolTip("自动选择优先使用已有 SRT。选文稿匹配时，按分集文稿出字，音频负责定时。")
+        mode_row = QHBoxLayout()
+        mode_row.addWidget(label("模式"))
         mode_row.addWidget(self.combo_task_mode, 1)
-        info_card.body().addLayout(mode_row)
+        body.addLayout(mode_row)
+        self.btn_bind_script = button("", "link", "绑定或更换分集文稿", size=15, tone="muted")
+        self.btn_bind_srt = button("", "link", "绑定或更换剪映 SRT", size=15, tone="muted")
+        self.btn_bind_script.clicked.connect(self._browse_script_for_selected)
+        self.btn_bind_srt.clicked.connect(self._browse_srt_for_selected)
+        self.script_file = label("未绑定", "FileName", flexible=True)
+        self.srt_file = label("未绑定", "FileName", flexible=True)
+        for title, field, action in (("文稿", self.script_file, self.btn_bind_script), ("SRT", self.srt_file, self.btn_bind_srt)):
+            row = QHBoxLayout()
+            caption = label(title)
+            caption.setFixedWidth(28)
+            row.addWidget(caption)
+            row.addWidget(field, 1)
+            action.setFixedSize(26, 24)
+            row.addWidget(action)
+            body.addLayout(row)
 
-        badges_row = QHBoxLayout()
-        badges_row.setSpacing(6)
-        self.pill_res = QLabel("分辨率: -")
-        self.pill_fps = QLabel("帧率: -")
-        self.pill_orient = QLabel("方向: -")
-        for p in (self.pill_res, self.pill_fps, self.pill_orient):
-            p.setObjectName("PillBadge")
-            badges_row.addWidget(p)
-        badges_row.addStretch()
-        info_card.body().addLayout(badges_row)
-
-        self.lbl_res_fps = QLabel("等待导入视频...")
-        self.lbl_res_fps.setObjectName("MutedLabel")
-        self.lbl_res_fps.setWordWrap(True)
-        info_card.body().addWidget(self.lbl_res_fps)
-
-        self.lbl_script_status = QLabel("台词文稿: 未绑定 · SRT: 未绑定")
-        self.lbl_script_status.setObjectName("MutedLabel")
-        self.lbl_script_status.setWordWrap(True)
-        info_card.body().addWidget(self.lbl_script_status)
-
-        self.lbl_master_script = QLabel("项目主剧本: 未导入")
-        self.lbl_master_script.setObjectName("MutedLabel")
-        self.lbl_master_script.setWordWrap(True)
-        info_card.body().addWidget(self.lbl_master_script)
-
-        track_row = QHBoxLayout()
-        track_row.addWidget(QLabel("目标音轨:"))
+        self.media_details = QWidget()
+        details = QVBoxLayout(self.media_details)
+        details.setContentsMargins(0, 1, 0, 0)
+        details.setSpacing(5)
+        badges = QHBoxLayout()
+        badges.setSpacing(4)
+        self.pill_res = label("—", "TinyLabel")
+        self.pill_fps = label("—", "TinyLabel")
+        self.pill_orient = label("—", "TinyLabel")
+        for item in (self.pill_res, self.pill_fps, self.pill_orient):
+            badges.addWidget(item)
+        badges.addStretch()
+        details.addLayout(badges)
+        self.lbl_res_fps = label("", "TinyLabel")
+        self.lbl_script_status = label("", "TinyLabel")
+        self.lbl_master_script = label("", "TinyLabel")
+        for item in (self.lbl_res_fps, self.lbl_script_status, self.lbl_master_script):
+            item.setWordWrap(True)
+            item.setMaximumHeight(38)
+            details.addWidget(item)
+        body.addWidget(self.media_details)
+        tracks = QHBoxLayout()
+        self.lbl_track = label("音轨")
         self.combo_track = ThemedComboBox()
+        self.combo_track.setAccessibleName("目标音轨")
+        self.combo_track.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.combo_track.currentIndexChanged.connect(self._on_track_changed)
-        track_row.addWidget(self.combo_track, 1)
-        info_card.body().addLayout(track_row)
-
-        self.lbl_warnings = QLabel("")
-        self.lbl_warnings.setObjectName("WarningBanner")
+        tracks.addWidget(self.lbl_track)
+        tracks.addWidget(self.combo_track, 1)
+        body.addLayout(tracks)
+        self.lbl_warnings = label("", "WarningBanner")
         self.lbl_warnings.setWordWrap(True)
-        self.lbl_warnings.setVisible(False)
-        info_card.body().addWidget(self.lbl_warnings)
-        lay.addWidget(info_card)
+        self.lbl_warnings.hide()
+        body.addWidget(self.lbl_warnings)
+        lay.addWidget(self.binding)
+        self._sync_details()
+
+    def _set_filter(self, key: str):
+        self._filter = key
+        for name, action in self.filter_actions.items():
+            action.setChecked(name == key)
+        self._filter_rows()
+
+    def _clear_filters(self):
+        with QSignalBlocker(self.search):
+            self.search.clear()
+        self._set_filter("all")
+
+    def _filter_rows(self, *_args):
+        query = self.search.text().strip().casefold()
+        hits = 0
+        for i, t in enumerate(self._tasks):
+            matched = self._filter == "all" or {
+                "pending": t.status in ("pending", "cancelled"),
+                "failed": t.status == "error",
+                "waiting": t.qc_status == "awaiting_confirmation",
+                "review": t.qc_status == "review",
+                "done": t.status == "done" and t.qc_status not in ("awaiting_confirmation", "review", "preview", "pending"),
+            }.get(self._filter, False)
+            if query and matched:
+                matched = any(query in name.casefold() for name in (
+                    t.episode_label, Path(t.video_path).name, Path(t.srt_path).name, Path(t.script_path).name))
+            self.table.setRowHidden(i, not matched)
+            hits += int(matched)
+        active = bool(query or self._filter != "all")
+        self._update_removal()
+        self.filter_info.setVisible(active and bool(self._tasks))
+        self.filter_info.setText(f"{self.filter_actions[self._filter].text()}  {hits} 集   ·   清除筛选")
+        self.filter_info.setToolTip("筛选仅影响列表，批量处理仍包含全部剧集。点击清除筛选。")
+        self.thumbnails.request()
+
+    def select_task(self, task_id: str):
+        row = self._rows.get(task_id)
+        if row is None:
+            return
+        if self.table.isRowHidden(row):
+            self._clear_filters()
+        if self._current_task_id == task_id:
+            self.episodeSelected.emit(task_id)
+        else:
+            self.table.selectRow(row)
+        self.table.scrollToItem(self.table.item(row, 0))
+
+    def _select_match(self):
+        for row in range(len(self._tasks)):
+            if not self.table.isRowHidden(row):
+                self.table.selectRow(row)
+                self.table.scrollToItem(self.table.item(row, 0))
+                return
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.thumbnails.suspend(self._busy)
+
+    def hideEvent(self, event):
+        self.thumbnails.suspend(True)
+        super().hideEvent(event)
+
+    def _choose_details(self, checked: bool) -> None:
+        self._details_choice = checked
+        self._sync_details()
+
+    def _sync_details(self) -> None:
+        expanded = bool(self._details_choice)
+        self.btn_details.setChecked(expanded)
+        self.btn_details.setText("收起" if expanded else "详情")
+        self.media_details.setVisible(expanded)
+        show_track = (expanded and self.combo_track.count() > 0) or self.combo_track.count() > 1
+        self.lbl_track.setVisible(show_track)
+        self.combo_track.setVisible(show_track)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self.thumbnails.request()
 
     def _make_dropzone(self) -> DropZoneFrame:
         self.dropzone = DropZoneFrame()
@@ -288,117 +430,157 @@ class ImportBatchPanel(QWidget):
             self.lbl_master_script.setText(f"项目主剧本: {name}（{mode_txt}）")
             self.lbl_master_script.setToolTip(script_path)
         else:
-            self.lbl_master_script.setText("项目主剧本: 未绑定（可点击上方「全剧剧本/拆集」或直接拖入）")
+            self.lbl_master_script.setText("项目主剧本：未绑定")
             self.lbl_master_script.setToolTip("")
 
+    def _update_removal(self) -> None:
+        row = self._rows.get(self._current_task_id)
+        visible = row is not None and not self.table.isRowHidden(row)
+        self.btn_remove.setEnabled(not self._busy and visible)
+        self.btn_remove.setToolTip("从队列移除本集，保留原始文件" if visible else "当前集已被筛选隐藏，请先选中要移除的剧集")
+
     def _remove_selected(self) -> None:
-        if self._current_task_id:
+        if self._current_task_id and self.btn_remove.isEnabled():
             self.removeEpisodeRequested.emit(self._current_task_id)
 
     def set_theme(self, mode: str) -> None:
         self._theme_mode = mode
         if hasattr(self, "dropzone"):
             self.dropzone.set_theme(mode)
-        if self._tasks:
-            self.set_tasks(self._tasks, select_task_id=self._current_task_id)
+        self._loupe.setIcon(icon("search", get_palette(mode).muted, 15))
+        for row, task in enumerate(self._tasks):
+            self._set_status_cell(row, task)
+        self.table.viewport().update()
+
+    def set_busy(self, busy: bool) -> None:
+        self._busy = busy
+        self.thumbnails.suspend(busy or not self.isVisible())
+        for control in (self.btn_batch_mode, self.btn_add_files, self.btn_add_folder, self.btn_bind_srt, self.btn_bind_script,
+                        self.btn_extract_script, self.btn_remove, self.combo_task_mode, self.combo_track,
+                        self.dropzone, self.btn_retry_failed):
+            control.setEnabled(not busy)
+        self._update_removal()
+
+    def _select_next_failure(self, *, waiting: bool = False) -> None:
+        rows = [i for i, t in enumerate(self._tasks)
+                if (t.qc_status == "awaiting_confirmation" if waiting else t.status == "error")]
+        if rows:
+            row = next((r for r in rows if r > self.table.currentRow()), rows[0])
+            if self.table.isRowHidden(row):
+                self._clear_filters()
+            already_selected = row == self.table.currentRow()
+            self.table.selectRow(row)
+            if already_selected and waiting:
+                self.episodeSelected.emit(self._tasks[row].task_id)
+            self.table.scrollToItem(self.table.item(row, 0))
+
+    def _update_summary(self) -> None:
+        failed = sum(t.status == "error" for t in self._tasks)
+        review = sum(t.status == "done" and t.qc_status == "review" for t in self._tasks)
+        labels = [f"{len(self._tasks)} 集"]
+        if failed:
+            labels.append(f"{failed} 失败")
+        if review:
+            labels.append(f"{review} 复核")
+        waiting = sum(t.qc_status == "awaiting_confirmation" for t in self._tasks)
+        if waiting:
+            labels.append(f"{waiting} 待确认")
+        self.queue_summary.setText(str(len(self._tasks)))
+        self.queue_summary.setToolTip(" · ".join(labels))
+        self.failure_bar.setVisible(bool(failed or waiting))
+        self.btn_next_confirmation.setVisible(bool(waiting))
+        self.btn_next_failure.setVisible(bool(failed))
+        self.btn_retry_failed.setVisible(bool(failed))
+        self.btn_next_confirmation.setText(f"待确认 {waiting}" if failed else f"查看待确认  ·  {waiting} 集")
+        self.btn_next_failure.setText(f"失败 {failed}" if waiting else "定位失败")
+        self.btn_retry_failed.setText("重试失败" if waiting else f"重试失败 {failed}")
+        if self._filter != "all":
+            self._filter_rows()
+        self._show_failure()
+
+    def _show_failure(self) -> None:
+        row = self._rows.get(self._current_task_id)
+        task = self._tasks[row] if row is not None else None
+        message = task.error_message if task and task.status == "error" else ""
+        if task and task.qc_status == "awaiting_confirmation":
+            message = task.status_message + "。请在「文稿对照」里逐句试听确认。"
+        self.error_detail.setToolTip(message)
+        compact = " ".join(message.split())
+        self.error_detail.setText(compact if len(compact) <= 48 else compact[:47] + "…")
+        self.error_detail.setVisible(bool(message))
+
+    def _set_status_cell(self, row: int, task: EpisodeTask) -> None:
+        item = self.table.item(row, 3)
+        if item is None:
+            item = QTableWidgetItem()
+            self.table.setItem(row, 3, item)
+        pal = get_palette(self._theme_mode)
+        color = {"done": pal.ok_text, "error": pal.err_text, "running": pal.accent}.get(task.status, pal.muted)
+        if task.status == "done" and task.qc_status in {"review", "pending", "awaiting_confirmation"}:
+            color = pal.warn_text
+        item.setText(task_status_label(task))
+        item.setToolTip(task.error_message or task.status_message)
+        item.setForeground(QColor(color))
+        self.table.viewport().update(self.table.visualRect(self.table.model().index(row, 0)))
 
     def set_tasks(self, tasks: list[EpisodeTask], select_task_id: str | None = None) -> None:
+        if not set(self._rows).intersection(t.task_id for t in tasks):
+            self._filter = "all"
+            self.filter_actions["all"].setChecked(True)
+            for key, action in self.filter_actions.items():
+                action.setChecked(key == "all")
+            with QSignalBlocker(self.search):
+                self.search.clear()
         self._tasks = tasks
+        self._rows = {t.task_id: row for row, t in enumerate(tasks)}
+        self.dropzone.setVisible(not tasks)
+        for item in (self.filters, self.tools, self.binding, self.table):
+            item.setVisible(bool(tasks))
         self.table.blockSignals(True)
         self.table.setRowCount(len(tasks))
-        target_row = -1
-        pal = get_palette(self._theme_mode)
-        c_done = QColor(pal.ok_text)
-        c_err = QColor(pal.err_text)
-        c_run = QColor(pal.accent)
         for row, task in enumerate(tasks):
-            ep_item = QTableWidgetItem(task.episode_label)
-            ep_item.setData(Qt.ItemDataRole.UserRole, task.task_id)
-            vid_name = Path(task.video_path).name
-
-            eff_mode = task.resolve_effective_mode()
-            assets: list[str] = []
-            if task.script_path:
-                assets.append(f"稿:{Path(task.script_path).name}")
-            if task.srt_path:
-                assets.append(f"SRT:{Path(task.srt_path).name}")
-            mode_desc = f"[{eff_mode.label_zh}]" + (f" {' '.join(assets)}" if assets else "")
-
-            status_map = {
-                "pending": "待处理",
-                "running": f"{int(task.progress * 100)}%",
-                "done": "已完成",
-                "error": "失败",
-                "cancelled": "已取消",
-            }
-            st_item = QTableWidgetItem(status_map.get(task.status, task.status))
-            if task.status == "done":
-                st_item.setForeground(c_done)
-            elif task.status == "error":
-                st_item.setForeground(c_err)
-            elif task.status == "running":
-                st_item.setForeground(c_run)
-
-            mode_item = QTableWidgetItem(mode_desc)
-            mode_item.setToolTip(
-                f"当前模式: {eff_mode.label_zh}\n"
-                f"文稿: {task.script_path or '无'}\n"
-                f"SRT: {task.srt_path or '无'}"
-            )
-
-            self.table.setItem(row, 0, ep_item)
-            self.table.setItem(row, 1, QTableWidgetItem(vid_name))
-            self.table.setItem(row, 2, mode_item)
-            self.table.setItem(row, 3, st_item)
-            self.table.setRowHeight(row, 30)
-
-            if task.task_id == (select_task_id or self._current_task_id):
-                target_row = row
-
-        if target_row < 0 and tasks:
-            target_row = 0
-        if target_row >= 0:
-            new_tid = tasks[target_row].task_id
-            prev_tid = self._current_task_id
-            self.table.selectRow(target_row)
-            self._current_task_id = new_tid
-            self.table.blockSignals(False)
-            if new_tid != prev_tid or self.combo_track.count() == 0:
-                self.show_media_info(tasks[target_row].media_info)
-        else:
-            self._current_task_id = ""
-            self.table.blockSignals(False)
-            self.show_media_info(None)
+            ep = QTableWidgetItem(task.episode_label)
+            ep.setData(Qt.ItemDataRole.UserRole, task.task_id)
+            video = QTableWidgetItem(Path(task.video_path).name)
+            video.setToolTip(task.video_path)
+            mode = task.resolve_effective_mode()
+            source = {
+                TaskMode.SRT_FIX: Path(task.srt_path).name or "缺字幕",
+                TaskMode.SCRIPT_MATCH: Path(task.script_path).name or "缺文稿",
+                TaskMode.ASR_GENERATE: "自动识别",
+            }[mode]
+            compact = source
+            if source.startswith("第") and "集." in source:
+                number = source[1:source.index("集.")]
+                if number.isdigit() and Path(source).suffix.lower() in {".md", ".txt", ".srt"}:
+                    compact = f"{number} · {Path(source).suffix[1:].upper()}"
+            asset = QTableWidgetItem(compact)
+            asset.setToolTip(f"当前模式：{mode.label_zh}\n文稿：{task.script_path or '无'}\n字幕：{task.srt_path or '无'}")
+            mode_tag = {TaskMode.SRT_FIX: "SRT 修正", TaskMode.SCRIPT_MATCH: "文稿匹配",
+                        TaskMode.ASR_GENERATE: "语音识别"}[mode]
+            ep.setData(Qt.ItemDataRole.UserRole + 1, f"{video.text()}  ·  {mode_tag}")
+            ep.setToolTip(f"{task.video_path}\n{asset.toolTip()}\n{task.error_message or task.status_message}")
+            ep.setData(Qt.ItemDataRole.AccessibleTextRole, f"{task.episode_label}  {mode_tag}  {task_status_label(task)}")
+            self.table.setItem(row, 0, ep)
+            self.table.setItem(row, 1, video)
+            self.table.setItem(row, 2, asset)
+            self._set_status_cell(row, task)
+        selected = self._rows.get(select_task_id or self._current_task_id, 0)
+        self._current_task_id = tasks[selected].task_id if tasks else ""
+        if tasks:
+            self.table.selectRow(selected)
+        self.table.blockSignals(False)
+        self.thumbnails.set_files(t.video_path for t in tasks)
+        self._filter_rows()
+        self.show_media_info(tasks[selected].media_info if tasks else None)
+        self._update_summary()
 
     def update_task_progress(self, task_id: str, task: EpisodeTask) -> None:
-        """Fast in-place status cell update without rebuilding table rows or interrupting audio."""
-        status_map = {
-            "pending": "待处理",
-            "running": f"{int(task.progress * 100)}%",
-            "done": "已完成",
-            "error": "失败",
-            "cancelled": "已取消",
-        }
-        pal = get_palette(self._theme_mode)
-        c_done = QColor(pal.ok_text)
-        c_err = QColor(pal.err_text)
-        c_run = QColor(pal.accent)
-        for row in range(self.table.rowCount()):
-            ep_item = self.table.item(row, 0)
-            if ep_item is None or ep_item.data(Qt.ItemDataRole.UserRole) != task_id:
-                continue
-            st_item = self.table.item(row, 3)
-            if st_item is None:
-                st_item = QTableWidgetItem()
-                self.table.setItem(row, 3, st_item)
-            st_item.setText(status_map.get(task.status, task.status))
-            if task.status == "done":
-                st_item.setForeground(c_done)
-            elif task.status == "error":
-                st_item.setForeground(c_err)
-            elif task.status == "running":
-                st_item.setForeground(c_run)
-            break
+        row = self._rows.get(task_id)
+        if row is not None:
+            self._set_status_cell(row, task)
+            if task.status != "running":
+                self._update_summary()
 
     def _on_selection_changed(self) -> None:
         rows = self.table.selectionModel().selectedRows()
@@ -410,6 +592,8 @@ class ImportBatchPanel(QWidget):
             return
         tid = item.data(Qt.ItemDataRole.UserRole)
         self._current_task_id = tid
+        self._update_removal()
+        self._show_failure()
         task = next((t for t in self._tasks if t.task_id == tid), None)
         self.show_media_info(task.media_info if task else None)
         self.episodeSelected.emit(tid)
@@ -420,13 +604,19 @@ class ImportBatchPanel(QWidget):
         self.combo_track.clear()
         cur_task = next((t for t in self._tasks if t.task_id == self._current_task_id), None)
         if cur_task is not None:
+            self.episode_title.setText(f"{cur_task.episode_label}素材")
+            for name, path, action in ((self.script_file, cur_task.script_path, self.btn_bind_script),
+                                       (self.srt_file, cur_task.srt_path, self.btn_bind_srt)):
+                name.setText(Path(path).name if path else "未绑定")
+                name.setToolTip(path or "点击右侧按钮绑定文件")
+                set_role(name, "FileName" if path else "MutedLabel")
+                action.setToolTip(f"更换 {Path(path).name}" if path else "选择文件进行绑定")
             m_idx = self.combo_task_mode.findData(cur_task.task_mode)
             self.combo_task_mode.setCurrentIndex(max(0, m_idx))
-            eff_lbl = cur_task.resolve_effective_mode().label_zh
             scr_str = f"已绑定 {Path(cur_task.script_path).name}" if cur_task.script_path else "未绑定"
             srt_str = f"已绑定 {Path(cur_task.srt_path).name}" if cur_task.srt_path else "未绑定"
             self.lbl_script_status.setText(
-                f"当前模式: {eff_lbl} · 文稿: {scr_str} · SRT: {srt_str}"
+                f"文稿: {scr_str} · SRT: {srt_str}"
             )
         else:
             self.combo_task_mode.setCurrentIndex(0)
@@ -438,6 +628,7 @@ class ImportBatchPanel(QWidget):
             self.pill_orient.setText("方向: -")
             self.lbl_res_fps.setText("等待导入视频或正在探测...")
             self.lbl_warnings.setVisible(False)
+            self._sync_details()
             self._loading_tracks = False
             self._loading_mode = False
             return
@@ -466,11 +657,13 @@ class ImportBatchPanel(QWidget):
                     all_warn.append(r)
 
         if all_warn:
-            self.lbl_warnings.setText("⚠ 风险与同步提示：\n• " + "\n• ".join(all_warn))
+            self.lbl_warnings.setToolTip("\n".join(all_warn))
+            self.lbl_warnings.setText(all_warn[0][:36] + ("…" if len(all_warn[0]) > 36 or len(all_warn) > 1 else ""))
             self.lbl_warnings.setVisible(True)
         else:
             self.lbl_warnings.setVisible(False)
 
+        self._sync_details()
         self._loading_tracks = False
         self._loading_mode = False
 

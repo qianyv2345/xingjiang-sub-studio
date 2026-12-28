@@ -12,6 +12,8 @@ from drama_studio.align.base import ASRSegment
 from drama_studio.models import AnomalyItem, AnomalySeverity, AnomalyType, SubtitleCue
 from drama_studio.nlp.punctuation import detect_text_language
 from drama_studio.nlp.script_io import ScriptDocument
+from drama_studio.nlp.script_proofread import Listen, proofread_transcript, protected_word
+from drama_studio.nlp.sentences import speech_sentences
 
 _DIGIT_ZH = {
     "0": "零", "1": "一", "2": "二", "3": "三", "4": "四",
@@ -40,9 +42,6 @@ _EN_CONTRACTIONS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"'s\b"), " is"),
 ]
 
-_SENT_SPLIT_ZH_EN = re.compile(r"(?<=[。？！?!])\s*|(?<=\.)\s+(?=[A-Z\"'\u4e00-\u9fff])")
-
-
 @dataclass
 class ScriptUnit:
     unit_idx: int
@@ -66,9 +65,14 @@ class ScriptMatchResult:
     extra_audio_segments: list[dict[str, Any]]
     duplicate_lines: list[dict[str, Any]]
     details: list[dict[str, Any]] = field(default_factory=list)
+    differences: list[dict[str, Any]] = field(default_factory=list)
+    # Only script-first results have a distinct acoustic input and output text.
+    timing_cues: list[SubtitleCue] | None = None
+    script_anchors: list[int] = field(default_factory=list)
 
     def to_report_dict(self) -> dict[str, Any]:
         return {
+            "text_policy": "strict" if self.timing_cues is not None else "balanced",
             "overall_confidence": round(self.overall_confidence, 4),
             "matched_segments": self.matched_count,
             "total_asr_segments": self.total_asr_segments,
@@ -80,6 +84,9 @@ class ScriptMatchResult:
             "extra_audio": self.extra_audio_segments[:50],
             "duplicate_lines": self.duplicate_lines[:50],
             "wording_conflicts": [d for d in self.details if d.get("text_source") == "asr_conflict"],
+            "differences": self.differences,
+            "corrected_count": sum(row["applied"] for row in self.differences),
+            "review_count": sum(row.get("needs_confirmation", not row["applied"]) for row in self.differences),
         }
 
 
@@ -123,7 +130,11 @@ def _pronunciation(text: str):
 def _agrees(asr: str, script: str, lang: str) -> bool:
     a, _ = normalize_for_matching(asr, lang)
     b, _ = normalize_for_matching(script, lang)
-    return a == b or (lang == "zh" and len(a) == len(b) and _pronunciation(a) == _pronunciation(b))
+    if a == b:
+        return True
+    if lang != "zh" or len(a) != len(b) or _pronunciation(a) != _pronunciation(b):
+        return False
+    return not any(protected_word(a, i, i + 1, y) for i, (x, y) in enumerate(zip(a, b)) if x != y)
 
 
 def compute_text_similarity(
@@ -167,12 +178,7 @@ def compute_text_similarity(
 def _build_script_units(script_doc: ScriptDocument) -> list[ScriptUnit]:
     units: list[ScriptUnit] = []
     for turn in script_doc.turns:
-        # Protect title dots like Dr. / Mr. before splitting multi-sentence turns
-        raw = turn.raw_line.strip()
-        prot = re.sub(r"\b(Dr|Mr|Mrs|Ms|Prof|Sr|Jr|St|vs|etc)\.\s+", r"\1<DOT> ", raw)
-        parts = [p.replace("<DOT>", ".").strip() for p in _SENT_SPLIT_ZH_EN.split(prot) if p.strip()]
-        if not parts:
-            parts = [raw]
+        parts = speech_sentences(turn.raw_line)
         for p in parts:
             norm_s, norm_toks = normalize_for_matching(p, turn.language)
             if not norm_s:
@@ -306,6 +312,7 @@ def match_asr_to_script(
     script_doc: ScriptDocument,
     *,
     min_match_confidence: float = 0.54,
+    listen: Listen | None = None,
 ) -> ScriptMatchResult:
     """Match VAD-windowed ASR segments onto script lines using local anchored sequence DP.
 
@@ -345,6 +352,8 @@ def match_asr_to_script(
             duplicate_lines=[],
         )
 
+    original_segments = asr_segments
+    asr_segments, differences = proofread_transcript(original_segments, script_doc, listen)
     n_asr = len(asr_segments)
     n_units = len(units)
     asr_norms = [normalize_for_matching(seg.text, seg.language) for seg in asr_segments]
@@ -819,6 +828,15 @@ def match_asr_to_script(
     extra_audio: list[dict[str, Any]] = []
     duplicate_records: list[dict[str, Any]] = []
     details: list[dict[str, Any]] = []
+    actions = {"near": "近音校正", "recovered": "局部复听补正"}
+    for row in differences:
+        if action := actions.get(row["action"]):
+            anomalies.append(AnomalyItem(
+                AnomalyType.SCRIPT_CORRECTION, AnomalySeverity.INFO,
+                row["start_ms"], row["end_ms"], None,
+                f"{action} · {row['asr_text'] or '漏识别'} → {row['script_text']}",
+                "请在文稿对照中试听，核对本次自动校正。",
+            ))
 
     matched_unit_counts: dict[int, int] = {}
     matched_asr_count = 0
@@ -897,9 +915,12 @@ def match_asr_to_script(
                                     confidence=min(0.54, cand.sim, min_seg_conf),
                                     anomaly_flags=["文稿与实录有差异"], src_win_start_ms=src_w_s, src_win_end_ms=src_w_e))
             anomalies.append(AnomalyItem(AnomalyType.TEXT_MISMATCH, AnomalySeverity.WARNING, seg_start_ms,
-                                         seg_end_ms, cue_index=cue_idx, message="识别与文稿存在增删或异词，已保留实录识别文字。",
-                                         suggestion="请试听此处并对照文稿。"))
-            details.append({"asr_text": asr_joined_text, "script_text": script_text, "matched": True,
+                                         seg_end_ms, cue_index=cue_idx, message=f"识别「{spoken[:42]}」与文稿有差异",
+                                         suggestion=f"文稿「{script_text[:42]}」，请试听复核。"))
+            original_text = (" " if lang == "en" else "").join(
+                s.text for s in original_segments[op.asr_start:op.asr_end])
+            details.append({"asr_text": original_text, "script_text": script_text, "matched": True,
+                            "output_text": spoken, "start_ms": seg_start_ms, "end_ms": seg_end_ms,
                             "text_source": "asr_conflict", "sim": round(cand.sim, 3)})
             continue
 
@@ -1009,4 +1030,5 @@ def match_asr_to_script(
         extra_audio_segments=extra_audio,
         duplicate_lines=duplicate_records,
         details=details,
+        differences=differences,
     )

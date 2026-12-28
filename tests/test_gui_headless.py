@@ -7,6 +7,7 @@ from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtCore import QEvent
 from PySide6.QtWidgets import QApplication
 
 from drama_studio.app import configure_runtime_environment
@@ -24,12 +25,13 @@ def _app() -> QApplication:
 
 
 def _cleanup_window(win: MainWindow, app: QApplication) -> None:
-    app.removeEventFilter(win)
-    win.audio_panel.release_sources()
-    win.close()
+    for worker in list(win._probe_workers):
+        assert worker.wait(5000)
+    app.processEvents()
+    # Never delete a window whose close event was deferred for a running worker.
+    assert win.close()
     win.deleteLater()
-    app.processEvents()
-    app.processEvents()
+    app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
 def test_batch_uses_origin_project_output_and_never_returns_as_switched_project(tmp_path, monkeypatch):
@@ -78,7 +80,7 @@ def test_batch_uses_origin_project_output_and_never_returns_as_switched_project(
 def test_template_slider_1l_2l_and_persistence(tmp_path: Path) -> None:
     app = _app()
     store = ConfigStore(base_dir=tmp_path / "cfg")
-    win = MainWindow(store=store)
+    win = MainWindow(store=store, enable_bridge=False)
 
     tp = win.template_panel
     # Default 9:16 preset (default 3 frames head/tail breathing room & anti-flash bridging)
@@ -135,7 +137,7 @@ def test_template_slider_1l_2l_and_persistence(tmp_path: Path) -> None:
     win._load_active_project_to_ui()
     tp.apply_aspect_preset("16:9")
     win._save_project_settings()
-    assert tp.chars_slider.value() == 20
+    assert tp.chars_slider.value() == 15
 
     store.switch_project("default")
     win._load_active_project_to_ui()
@@ -157,7 +159,7 @@ def test_template_slider_1l_2l_and_persistence(tmp_path: Path) -> None:
 def test_import_and_undo_redo_in_gui(tmp_path: Path) -> None:
     app = _app()
     store = ConfigStore(base_dir=tmp_path / "cfg2")
-    win = MainWindow(store=store)
+    win = MainWindow(store=store, enable_bridge=False)
 
     fx = Path(__file__).resolve().parent / "fixtures"
     win.import_paths([str(fx / "第01集_粗剪.mp4"), str(fx / "第01集_粗剪.srt")])
@@ -330,7 +332,7 @@ def test_import_and_undo_redo_in_gui(tmp_path: Path) -> None:
         ),
     )
     assert win.template_panel.current_template().aspect_preset == "16:9"
-    assert win.template_panel.chars_slider.value() == 20
+    assert win.template_panel.chars_slider.value() == 15
 
     # Remove all tasks -> restores default 9:16
     win.tasks = [land_task]
@@ -377,7 +379,7 @@ def test_mainwindow_nonblocking_progress_relayout_and_scrubber(tmp_path: Path) -
 
     app = _app()
     store = ConfigStore(base_dir=tmp_path / "cfg_nb")
-    win = MainWindow(store=store)
+    win = MainWindow(store=store, enable_bridge=False)
 
     wav_in = tmp_path / "in.wav"
     wav_out = tmp_path / "out.wav"

@@ -8,7 +8,6 @@ import json
 import os
 from pathlib import Path
 import re
-import time
 from typing import Any
 
 from drama_studio.storage import atomic_replace_file
@@ -311,7 +310,12 @@ def save_script_match_cache(path: Path, res: ScriptMatchResult) -> None:
         "extra_audio_segments": res.extra_audio_segments,
         "duplicate_lines": res.duplicate_lines,
         "details": res.details,
+        # UI confirmation is specific to a reviewed result, never a reusable model prediction.
+        "differences": [{**row, "confirmed": False} if "confirmed" in row else row for row in res.differences],
+        "timing_cues": None if res.timing_cues is None else [_cue_to_dict(c) for c in res.timing_cues],
+        "script_anchors": res.script_anchors,
     }
+    payload["checksum"] = stable_param_hash(payload)
     atomic_write_json(path, payload)
 
 
@@ -320,6 +324,31 @@ def load_script_match_cache(path: Path) -> ScriptMatchResult | None:
     if not isinstance(d, dict) or "cues" not in d:
         return None
     try:
+        if d.pop("checksum", None) != stable_param_hash(d):
+            return None
+        if d.get("timing_cues") is not None:
+            anchors = d["script_anchors"]
+            count = sum(ch.isalnum() for c in d["timing_cues"] for ch in c["raw_text"])
+            known = [i for i in anchors if i >= 0]
+            if (any(type(i) is not int or i < -1 or i >= count for i in anchors)
+                    or any(a > b for a, b in zip(known, known[1:]))):
+                return None
+            gaps = extras = 0
+            for row in d["differences"]:
+                if row["confirmed"] or not 0 <= row["offset"] <= len(anchors):
+                    return None
+                gaps += bool(row["needs_confirmation"])
+                if row.get("observed_offsets"):
+                    lo, hi = row["observed_offsets"]
+                    if not 0 <= lo < hi <= count:
+                        return None
+                    extras += 1
+                if row.get("audition_offsets"):
+                    lo, hi = row["audition_offsets"]
+                    if not 0 <= lo < hi <= len(anchors):
+                        return None
+            if extras != len(d["extra_audio_segments"]) or gaps + extras != len(d["anomalies"]):
+                return None
         return ScriptMatchResult(
             cues=[_cue_from_dict(c) for c in d["cues"]],
             anomalies=[_anomaly_from_dict(a) for a in d.get("anomalies", [])],
@@ -331,6 +360,9 @@ def load_script_match_cache(path: Path) -> ScriptMatchResult | None:
             extra_audio_segments=list(d.get("extra_audio_segments", [])),
             duplicate_lines=list(d.get("duplicate_lines", [])),
             details=list(d.get("details", [])),
+            differences=list(d.get("differences", [])),
+            timing_cues=None if d.get("timing_cues") is None else [_cue_from_dict(c) for c in d["timing_cues"]],
+            script_anchors=[int(i) for i in d.get("script_anchors", [])],
         )
     except Exception:
         return None
@@ -359,6 +391,7 @@ def save_forced_align_cache(path: Path, stage: ForcedAlignmentStageResult) -> No
             for w in stage.aligned_windows
         ],
     }
+    payload["checksum"] = stable_param_hash(payload)
     atomic_write_json(path, payload)
 
 
@@ -367,6 +400,8 @@ def load_forced_align_cache(path: Path) -> ForcedAlignmentStageResult | None:
     if not isinstance(d, dict) or "aligned_windows" not in d:
         return None
     try:
+        if d.pop("checksum", None) != stable_param_hash(d):
+            return None
         windows = [
             AlignedUtteranceData(
                 clean_text=str(w["clean_text"]),
@@ -381,6 +416,10 @@ def load_forced_align_cache(path: Path) -> ForcedAlignmentStageResult | None:
             )
             for w in d["aligned_windows"]
         ]
+        if any(not w.cues_snapshot or w.window_start_ms < 0 or w.window_end_ms <= w.window_start_ms
+               or any(c.start_ms < 0 or c.end_ms <= c.start_ms or not c.char for c in w.char_timings)
+               for w in windows):
+            return None
         return ForcedAlignmentStageResult(
             aligned_windows=windows,
             global_offset_ms=int(d.get("global_offset_ms", 0)),
@@ -423,6 +462,41 @@ def load_layout_cache(path: Path) -> AlignmentEngineResult | None:
         return None
 
 
+def valid_cached_wav(path: Path, rate: int, bits: int, *, duration_ms: int = 0, frames: int = 0) -> bool:
+    """A cancelled or truncated WAV must not repeatedly poison later attempts."""
+    import soundfile as sf
+
+    if not path.is_file():
+        return False
+    try:
+        with sf.SoundFile(path) as stream:
+            if stream.samplerate != rate or stream.subtype != f"PCM_{bits}" or stream.frames < 1:
+                return False
+            if frames and stream.frames != frames:
+                return False
+            if duration_ms and abs(stream.frames * 1000 / rate - duration_ms) > 2:
+                return False
+            stream.seek(stream.frames - 1)
+            return len(stream.read(1)) == 1
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def load_vad_cache(path: Path, duration_ms: int) -> list[tuple[int, int]] | None:
+    data = read_json_safe(path)
+    if not isinstance(data, dict) or not isinstance(data.get("vad_spans"), list):
+        return None
+    try:
+        spans = [(int(s), int(e)) for s, e in data["vad_spans"]]
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if any(s < 0 or e <= s or e > duration_ms + 1 for s, e in spans):
+        return None
+    if any(a[1] > b[0] for a, b in zip(spans, spans[1:])):
+        return None
+    return spans
+
+
 def save_leveling_meta_cache(path: Path, out: LevelingOutput) -> None:
     payload = {
         "report": asdict(out.report),
@@ -441,6 +515,11 @@ def load_leveling_meta_cache(path: Path) -> dict[str, Any] | None:
     if not isinstance(d, dict) or "report" not in d:
         return None
     try:
+        for x, y in (("gain_curve_times_ms", "gain_curve_db"),
+                     ("waveform_times_ms", "waveform_before_peaks"),
+                     ("waveform_times_ms", "waveform_after_peaks")):
+            if not isinstance(d.get(x), list) or not isinstance(d.get(y), list) or len(d[x]) != len(d[y]):
+                return None
         d["report_obj"] = AudioAnalysisReport(**d["report"])
         d["vad_spans_ms"] = [(int(s), int(e)) for s, e in d.get("vad_spans_ms", [])]
         return d

@@ -18,7 +18,6 @@ from drama_studio.nlp.segmenter import (
     build_unit_tokens,
     measure_text_width,
     segment_tokens_dp,
-    verify_text_integrity,
     width_fits_limit,
 )
 import numpy as np
@@ -49,7 +48,8 @@ def test_english_punctuation_apostrophes_abbreviations_and_word_count() -> None:
 
 
 def test_english_two_line_26_chars_min_words_and_protection() -> None:
-    tpl = SubtitleTemplate.preset_english_default()
+    tpl = SubtitleTemplate.preset_english_portrait()
+    tpl.max_chars_per_line = 26  # Exercise the original narrow two-line boundary.
     assert tpl.language == "en"
     assert tpl.max_lines == 2
     assert tpl.max_chars_per_line == 26

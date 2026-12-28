@@ -1,4 +1,4 @@
-"""Shared themed & animated UI controls (DWM-rounded ComboBox & frosted sliding SegmentTrack)."""
+"""Windows combo popups, animated segmented controls and the studio background."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from PySide6.QtCore import (
     Qt,
     QVariantAnimation,
 )
-from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from drama_studio.gui.theme import get_palette
+from drama_studio.gui.theme import get_palette, normalize_theme_mode
 
 
 def _hex_to_colorref(hex_color: str) -> ctypes.c_uint32:
@@ -249,11 +249,22 @@ class AnimatedSegmentTrack(QFrame):
         path = QPainterPath()
         path.addRoundedRect(self._pill_rect, 7.0, 7.0)
 
-        grad = QLinearGradient(self._pill_rect.topLeft(), self._pill_rect.bottomRight())
-        grad.setColorAt(0.0, QColor(pal.primary_start))
-        grad.setColorAt(1.0, QColor(pal.primary_end))
-        p.fillPath(path, grad)
+        p.fillPath(path, QColor(pal.surface))
+        p.setPen(QPen(QColor(pal.line), 1.0))
+        p.drawRoundedRect(self._pill_rect.adjusted(0.5, 0.5, -0.5, -0.5), 5.5, 5.5)
 
-        # Subtle frosted inner top gloss on active capsule
-        p.setPen(QPen(QColor(255, 255, 255, 72 if not pal.is_dark else 45), 1.0))
-        p.drawRoundedRect(self._pill_rect.adjusted(0.5, 0.5, -0.5, -0.5), 6.5, 6.5)
+
+class StudioCanvas(QWidget):
+    """The neutral gap between independent edit panes."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.theme_mode = "light"
+
+    def set_theme(self, mode: str) -> None:
+        self.theme_mode = normalize_theme_mode(mode)
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(get_palette(self.theme_mode).background))

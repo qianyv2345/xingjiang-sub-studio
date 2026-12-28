@@ -112,8 +112,8 @@ def verify(exe, folder, models, device):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        if command("--smoke-test") != 0:
-            raise RuntimeError("打包程序启动测试失败")
+        if command("--smoke-test", "--preview-file", body["video"]) != 0:
+            raise RuntimeError("打包程序启动或视频预览测试失败")
         assert job("submitted", "submit", request)["state"] == "queued"
         result = job("processed", "run", body["job_id"])
         assert result["state"] == "done", result

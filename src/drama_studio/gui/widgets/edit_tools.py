@@ -3,9 +3,8 @@
 from copy import deepcopy
 from pathlib import Path
 
-from PySide6.QtCore import QUrl
-from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
-from PySide6.QtMultimediaWidgets import QVideoWidget
+from PySide6.QtCore import Qt
+from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -13,87 +12,100 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFormLayout,
     QHBoxLayout,
-    QLabel,
     QListWidget,
-    QPushButton,
     QSpinBox,
     QVBoxLayout,
+    QWidget,
 )
+from drama_studio.gui.widgets.studio_controls import button as studio_button, label as studio_label
+from drama_studio.gui.widgets.studio_monitor import StudioMonitor
 from drama_studio.models import GainRange
 
 
-class VideoPreview(QDialog):
-    def __init__(self, audio_player, parent):
-        super().__init__(parent)
-        self.setWindowTitle("粗剪视频预览")
-        self.resize(720, 480)
-        self.clock = audio_player
-        self.player = QMediaPlayer(self)
-        self.own_audio = QAudioOutput(self)
-        self.player.setAudioOutput(self.own_audio)
-        layout = QVBoxLayout(self)
-        self.video = QVideoWidget()
-        self.caption = QLabel()
-        self.caption.setWordWrap(True)
-        self.caption.setStyleSheet("font-size: 19px;")
-        self.player.setVideoOutput(self.video)
-        layout.addWidget(self.video, 1)
-        layout.addWidget(self.caption)
-        self.play_button = QPushButton("播放 / 暂停")
-        self.play_button.clicked.connect(self.toggle_play)
-        layout.addWidget(self.play_button)
-        self.clock.sourceChanged.connect(
-            lambda _: self.sync(self.clock.position(), force=True)
-        )
-        self.player.errorOccurred.connect(lambda error, msg: self.caption.setText(msg))
-        self.clock.positionChanged.connect(self.sync)
-        self.clock.playbackStateChanged.connect(
-            lambda _: self.sync(self.clock.position())
-        )
-        self.player.mediaStatusChanged.connect(self._loaded)
+class _MonitorSurface(QWidget):
+    """A second viewport shares the same decoded frame and subtitle timeline."""
 
-    def _loaded(self, status):
-        if status == QMediaPlayer.MediaStatus.LoadedMedia:
-            self.sync(self.clock.position(), force=True)
+    def __init__(self, source: StudioMonitor, parent):
+        super().__init__(parent)
+        self.source = source
+        source.pictureChanged.connect(self.update)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAccessibleName("独立原片预览")
+
+    def videoSink(self):
+        return self.source.sink
+
+    def paintEvent(self, event):
+        self.source.render_on(self)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.source.toggleRequested.emit()
+            event.accept()
+
+
+class VideoPreview(QDialog):
+    def __init__(self, audio_player, parent, *, monitor: StudioMonitor | None = None):
+        super().__init__(parent)
+        self.setWindowTitle("原片预览")
+        self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, True)
+        self.resize(854, 536)
+        self.clock = audio_player
+        self._standalone = monitor is None
+        self.monitor = monitor or StudioMonitor(audio_player, self)
+        if self._standalone:
+            self.monitor.hide()
+            self.monitor.toggleRequested.connect(self._toggle_local)
+        self.player = self.monitor.player
+        self.own_audio = self.monitor.audio
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        self.video = _MonitorSurface(self.monitor, self)
+        layout.addWidget(self.video, 1)
+        controls = QHBoxLayout()
+        controls.setContentsMargins(14, 8, 14, 8)
+        self.name = studio_label("", "SectionTitle", flexible=True)
+        controls.addWidget(self.name, 1)
+        self.play_button = studio_button("播放 / 暂停", "play", "播放 / 暂停  空格", style="Slim")
+        self.play_button.clicked.connect(self.toggle_play)
+        controls.addWidget(self.play_button)
+        done = studio_button("返回工作区", "back", "关闭独立预览  Esc", style="Slim")
+        done.clicked.connect(self.close)
+        controls.addWidget(done)
+        layout.addLayout(controls)
 
     def open_video(self, path):
+        self.name.setText(Path(path).name)
+        self.name.setToolTip(str(path))
+        if self._standalone:
+            self.monitor.set_clip(str(path))
         self.show()
+        self.monitor.set_mirrored(True)
         self.raise_()
-        url = QUrl.fromLocalFile(str(Path(path).resolve()))
-        if self.player.source() != url:
-            self.caption.clear()
-            self.player.setSource(url)
-        self.sync(self.clock.position(), force=True)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Space:
+            if not event.isAutoRepeat():
+                self.toggle_play()
+            event.accept()
+        else:
+            super().keyPressEvent(event)
+
+    def _toggle_local(self):
+        if self.clock.source().isEmpty():
+            self.monitor.toggle_original()
+        elif self.clock.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self.clock.pause()
+        else:
+            self.clock.play()
 
     def toggle_play(self):
-        player = self.player if self.clock.source().isEmpty() else self.clock
-        if player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
-            player.pause()
-        else:
-            player.play()
-
-    def sync(self, ms, *, force=False):
-        if not self.isVisible():
-            return
-        self.own_audio.setMuted(not self.clock.source().isEmpty())
-        if self.clock.source().isEmpty():
-            return
-        playing = self.clock.playbackState() == QMediaPlayer.PlaybackState.PlayingState
-        if force or abs(self.player.position() - ms) > (90 if playing else 8):
-            self.player.setPosition(ms)
-        if (
-            playing
-            and self.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState
-        ):
-            self.player.play()
-        elif (
-            not playing
-            and self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
-        ):
-            self.player.pause()
+        self.monitor.toggleRequested.emit()
 
     def hideEvent(self, event):
-        self.player.stop()
+        if not event.spontaneous():
+            self.monitor.set_mirrored(False)
         super().hideEvent(event)
 
 
@@ -102,7 +114,16 @@ class RangeEditor(QDialog):
         super().__init__(parent)
         self.setWindowTitle("本集局部音量")
         self.ranges = deepcopy(ranges)
+        self.resize(438, 490)
         lay = QVBoxLayout(self)
+        lay.setSpacing(10)
+        lay.setContentsMargins(16, 16, 16, 16)
+        lay.addWidget(studio_label("区间音量", "PageTitle"))
+        source = cue.effective_text if cue else "可手动指定起点和终点。"
+        context = studio_label(" ".join(source.split()), "SoftBanner")
+        context.setWordWrap(True)
+        context.setToolTip(source)
+        lay.addWidget(context)
         form = QFormLayout()
         self.start, self.end = QSpinBox(), QSpinBox()
         for spin in (self.start, self.end):
@@ -145,21 +166,46 @@ class RangeEditor(QDialog):
         self.gain.setSuffix(" dB")
         form.addRow("区间增益", self.gain)
         lay.addLayout(form)
+        self.gain.setSingleStep(0.5)
+        self.gain.setDecimals(2)
         self.list = QListWidget()
-        lay.addWidget(self.list)
+        self.list.setObjectName("Jobs")
+        self.list.setAccessibleName("本集调整区间")
         bar = QHBoxLayout()
-        for label, fn in (("添加区间", self.add), ("移除选中", self.remove)):
-            button = QPushButton(label)
-            button.clicked.connect(fn)
-            bar.addWidget(button)
+        self.summary = studio_label("已添加 0 段", "MutedLabel", flexible=True)
+        bar.addWidget(self.summary, 1)
+        self.remove_button = studio_button("移除", "remove", style="Slim")
+        self.remove_button.clicked.connect(self.remove)
+        bar.addWidget(self.remove_button)
+        self.add_button = studio_button("添加区间", "add", style="Outline")
+        self.add_button.clicked.connect(self.add)
+        bar.addWidget(self.add_button)
         lay.addLayout(bar)
+        lay.addWidget(self.list, 1)
+        self.notice = studio_label("添加区间并保存后，请在「音频」重新均衡本集。")
+        self.notice.setWordWrap(True)
+        lay.addWidget(self.notice)
+        self.start.valueChanged.connect(self._validate)
+        self.end.valueChanged.connect(self._validate)
+        self.list.currentRowChanged.connect(lambda row: self.remove_button.setEnabled(row >= 0))
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("保存区间")
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setObjectName("PrimaryButton")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         lay.addWidget(buttons)
         self.refresh()
+        self._validate()
+
+    def _validate(self):
+        valid = self.start.value() < self.end.value()
+        self.add_button.setEnabled(valid)
+        self.notice.setText(
+            "添加区间并保存后，请在「音频」重新均衡本集。" if valid else "终点需要晚于起点。"
+        )
 
     def _select_word(self):
         start, end = self.words.currentData()
@@ -168,9 +214,11 @@ class RangeEditor(QDialog):
 
     def refresh(self):
         self.list.clear()
+        self.summary.setText(f"已添加 {len(self.ranges)} 段")
+        self.remove_button.setEnabled(False)
         for item in self.ranges:
             self.list.addItem(
-                f"{item.start_ms} – {item.end_ms} ms    {item.gain_db:+.1f} dB"
+                f"{item.start_ms} – {item.end_ms} ms    {item.gain_db:+.2f} dB"
             )
 
     def add(self):
@@ -179,6 +227,7 @@ class RangeEditor(QDialog):
                 GainRange(self.start.value(), self.end.value(), self.gain.value())
             )
             self.refresh()
+            self.list.setCurrentRow(len(self.ranges) - 1)
 
     def remove(self):
         index = self.list.currentRow()

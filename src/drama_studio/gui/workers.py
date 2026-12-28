@@ -5,6 +5,7 @@ from __future__ import annotations
 from copy import deepcopy
 from pathlib import Path
 import traceback
+from uuid import uuid4
 
 from PySide6.QtCore import QThread, Signal
 
@@ -71,7 +72,8 @@ class ProcessingWorker(QThread):
         cache_max_size_mb: int = 4096,
     ) -> None:
         super().__init__()
-        self.jobs = jobs
+        # Queued UI edits cannot mutate inputs halfway through inference.
+        self.jobs = deepcopy(jobs)
         self.alignment_cfg = deepcopy(alignment_cfg)
         self.export_cfg = deepcopy(export_cfg)
         self.resolve_project_id = resolve_project_id
@@ -82,25 +84,32 @@ class ProcessingWorker(QThread):
         self.templates_by_lang = deepcopy(templates_by_lang) if templates_by_lang else None
         self.cache_max_size_mb = cache_max_size_mb
         self.cancel_token = CancellationToken()
+        self.cancelled = False
 
     def request_cancel(self) -> None:
         self.cancel_token.cancel()
         self.requestInterruption()
 
     def run(self) -> None:
+        try:
+            self._run_tasks()
+        finally:
+            self.cancelled = self.cancelled or self.cancel_token.is_cancelled
+            self.allFinished.emit(self.cancelled)
+
+    def _run_tasks(self) -> None:
         for task, tpl, audio_cfg in self.jobs:
             if self.cancel_token.is_cancelled:
-                self.allFinished.emit(True)
+                self.cancelled = True
                 return
 
             tid = task.task_id
-            eff_mode = task.resolve_effective_mode().label_zh
-            self.logMessage.emit(
-                f"=== 开始处理：{task.episode_label} ({Path(task.video_path).name}) · 模式={eff_mode} · 动作={self.stage_action} ==="
-            )
-            self.taskProgress.emit(tid, 0.02, "准备任务...")
-
             try:
+                eff_mode = task.resolve_effective_mode().label_zh
+                self.logMessage.emit(
+                    f"=== 开始处理：{task.episode_label} ({Path(task.video_path).name}) · 模式={eff_mode} · 动作={self.stage_action} ==="
+                )
+                self.taskProgress.emit(tid, 0.02, "准备任务...")
                 def _prog(p: float, msg: str, _tid: str = tid) -> None:
                     self.taskProgress.emit(_tid, p, msg)
                     self.logMessage.emit(f"[{task.episode_label}] {msg}")
@@ -125,14 +134,16 @@ class ProcessingWorker(QThread):
                     cancel_token=self.cancel_token,
                     progress_cb=_prog,
                 )
-                self.taskCompleted.emit(tid, result)
                 hits_note = f" · 缓存命中={','.join(result.cache_hits)}" if result.cache_hits else ""
+                phase = {"blocked": "质检未通过", "awaiting_confirmation": "等待试听确认，暂未导出",
+                         "preview": "已生成预览"}.get(getattr(result, "delivery_qc", {}).get("status"), "完成处理")
                 self.logMessage.emit(
-                    f"=== 完成处理：{task.episode_label} ({result.detected_language.upper()}{hits_note}) ==="
+                    f"=== {phase}：{task.episode_label} ({result.detected_language.upper()}{hits_note}) ==="
                 )
+                self.taskCompleted.emit(tid, result)
             except InterruptedError:
                 self.logMessage.emit(f"[{task.episode_label}] 用户取消任务。")
-                self.allFinished.emit(True)
+                self.cancelled = True
                 return
             except (MissingASRModelError, MissingAlignerModelError) as exc:
                 self.logMessage.emit(f"[{task.episode_label}] 缺少所需 AI 模型：{exc}")
@@ -141,9 +152,7 @@ class ProcessingWorker(QThread):
             except Exception as exc:
                 tb = traceback.format_exc()
                 self.logMessage.emit(f"[{task.episode_label}] 错误：{exc}\n{tb}")
-                self.taskFailed.emit(tid, str(exc))
-
-        self.allFinished.emit(self.cancel_token.is_cancelled)
+                self.taskFailed.emit(tid, str(exc) or type(exc).__name__)
 
 
 class AudioRelevelWorker(QThread):
@@ -166,24 +175,45 @@ class AudioRelevelWorker(QThread):
         self.task_id = task_id
         self.extracted_wav_path = extracted_wav_path
         self.output_wav_path = output_wav_path
+        # The previous mix can still be in use by the player or by an
+        # edit restored in another project. Only publish after the UI
+        # validates the exact inputs and settings used for this render.
+        target = Path(output_wav_path)
+        self.staged_wav = target.with_name(f".mix-{uuid4().hex}.wav")
         self.audio_cfg = deepcopy(audio_cfg)
         self.cues = deepcopy(cues)
         self.vad_spans_ms = list(vad_spans_ms)
         self.bit_depth = bit_depth
 
+    def commit_mix(self) -> None:
+        from drama_studio.storage import atomic_replace_file
+
+        atomic_replace_file(self.staged_wav, Path(self.output_wav_path))
+
+    def discard_mix(self) -> None:
+        self.staged_wav.unlink(missing_ok=True)
+
     def run(self) -> None:
         try:
             out = process_voice_leveling(
                 self.extracted_wav_path,
-                self.output_wav_path,
+                str(self.staged_wav),
                 self.audio_cfg,
                 cues=self.cues,
                 bit_depth=self.bit_depth,
                 precomputed_vad_spans=self.vad_spans_ms,
             )
+            if self.isInterruptionRequested():
+                self.discard_mix()
+                return
             self.finishedOk.emit(self.task_id, out)
         except Exception as exc:
-            self.failed.emit(self.task_id, str(exc))
+            try:
+                self.discard_mix()
+            except OSError as cleanup_error:
+                self.failed.emit(self.task_id, f"{exc}（清理临时混音失败：{cleanup_error}）")
+            else:
+                self.failed.emit(self.task_id, str(exc))
 
 
 class RelayoutWorker(QThread):
@@ -229,7 +259,7 @@ class RelayoutWorker(QThread):
                 else:
                     a16 = np.zeros(0, dtype=np.float32)
 
-            new_cues, _, _ = relayout_cues_with_template(
+            new_cues, _, valid = relayout_cues_with_template(
                 self.raw_cues,
                 self.template,
                 duration_ms=self.duration_ms,
@@ -238,6 +268,8 @@ class RelayoutWorker(QThread):
                 video_fps=self.video_fps,
                 extra_phrases=self.extra_phrases,
             )
+            if not valid:
+                raise ValueError("重排后的文字与当前字幕不一致，已保留重排前的版本。")
             self.finishedOk.emit(self.task_id, self.raw_cues, new_cues, a16)
         except Exception as exc:
             self.failed.emit(self.task_id, str(exc))

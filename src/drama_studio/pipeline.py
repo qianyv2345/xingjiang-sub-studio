@@ -3,18 +3,17 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
-import shutil
 import threading
 import time
 from typing import Callable, Literal
 
-import numpy as np
 import soundfile as sf
 
-from drama_studio.align.asr_engine import run_asr_transcription, select_asr_model_id
+from drama_studio.align.asr_engine import review_speech_windows, run_asr_transcription, select_asr_model_id
 from drama_studio.align.base import ASRSegment
+from drama_studio.align.script_projection import project_script_timeline
 from drama_studio.align.engine import (
     AlignmentEngineResult,
     ForcedAlignmentStageResult,
@@ -36,6 +35,8 @@ from drama_studio.cache import (
     load_layout_cache,
     load_leveling_meta_cache,
     load_script_match_cache,
+    load_vad_cache,
+    valid_cached_wav,
     prune_stage_cache,
     read_json_safe,
     save_asr_cache,
@@ -66,7 +67,11 @@ from drama_studio.nlp.punctuation import detect_text_language
 from drama_studio.nlp.review_store import PARSER_VERSION
 from drama_studio.nlp.script_io import parse_dialogue_script
 from drama_studio.nlp.script_matcher import ScriptMatchResult, match_asr_to_script
-from drama_studio.nlp.srt_io import load_srt
+from drama_studio.nlp.transcript_review import bind_review_timeline
+from drama_studio.nlp.script_timing import letters, script_first_match
+from drama_studio.media.inputs import check_episode_inputs, source_stamp
+from drama_studio.media.pairing import extract_episode_number
+from drama_studio.nlp.segmenter import verify_text_integrity
 
 StageAction = Literal[
     "full",
@@ -105,15 +110,14 @@ def _select_template_for_language(
         return deepcopy(task.template_override)
     if base_template.language == detected_lang:
         return deepcopy(base_template)
-    if templates_by_lang and detected_lang in templates_by_lang:
-        return deepcopy(templates_by_lang[detected_lang])
-    if detected_lang == "en":
-        if media_info is not None and media_info.orientation == Orientation.PORTRAIT:
-            return SubtitleTemplate.preset_english_portrait()
-        return SubtitleTemplate.preset_english_default()
-    if media_info is not None and media_info.orientation == Orientation.LANDSCAPE:
-        return SubtitleTemplate.preset_landscape_16_9()
-    return SubtitleTemplate.preset_portrait_9_16()
+    target = (templates_by_lang or {}).get(detected_lang)
+    aspect = base_template.aspect_preset
+    if aspect not in {"9:16", "16:9"}:
+        aspect = "9:16" if media_info and media_info.orientation == Orientation.PORTRAIT else "16:9"
+    if target and (not target.is_builtin or target.aspect_preset == aspect):
+        return deepcopy(target)
+    preset = SubtitleTemplate.for_layout(detected_lang, aspect)
+    return deepcopy((templates_by_lang or {}).get(preset.template_id, preset))
 
 
 def _asr_segments_to_coarse_cues(segments: list[ASRSegment]) -> list[SubtitleCue]:
@@ -244,12 +248,21 @@ def _process_episode(
     # ---- Stage 1: Probe & Audio Extraction ----
     t0 = time.perf_counter()
     _p(0.04, "阶段 1/3 · 检测视频编码、帧率、音轨与文件指纹...")
-    media_info = task.media_info or probe_media(task.video_path)
+    stamp = source_stamp(task)
+    changed = task.source_stamp and task.source_stamp != stamp
+    media_info = probe_media(task.video_path) if changed or not task.media_info else deepcopy(task.media_info)
     media_info.selected_audio_index = task.selected_audio_index
     if not media_info.audio_tracks:
         raise RuntimeError(f"视频文件 {media_info.file_name} 不包含音轨，无法处理。")
 
-    track_idx = max(0, min(task.selected_audio_index, len(media_info.audio_tracks) - 1))
+    if stage_action in {"asr_only", "script_match_only"}:
+        # Advanced previews explicitly select their source, even with an SRT attached.
+        task = replace(task, task_mode="asr_generate" if stage_action == "asr_only" else "script_match")
+    eff_mode = task.resolve_effective_mode()
+    raw_cues = check_episode_inputs(task, media_info.duration_ms)
+    if not 0 <= task.selected_audio_index < len(media_info.audio_tracks):
+        raise ValueError(f"视频没有第 {task.selected_audio_index + 1} 条音轨，请重新选择目标音轨。")
+    track_idx = task.selected_audio_index
     sel_track = media_info.audio_tracks[track_idx]
     track_offset_ms = round(sel_track.start_time_ms - media_info.video_start_time_ms, 2)
 
@@ -271,7 +284,11 @@ def _process_episode(
     raw_wav_path = ep_cache / f"extracted_{audio_key}.wav"
     audio_meta_path = ep_cache / f"extracted_{audio_key}.meta.json"
 
-    if raw_wav_path.is_file() and audio_meta_path.is_file() and not force_recompute:
+    force_audio = force_recompute and stage_action == "full"
+    expected_meta = {"audio_key": audio_key, "duration_ms": media_info.duration_ms}
+    if (not force_audio and read_json_safe(audio_meta_path) == expected_meta and
+            valid_cached_wav(raw_wav_path, export_cfg.wav_sample_rate, export_cfg.wav_bit_depth,
+                             duration_ms=media_info.duration_ms)):
         cache_hits.append("audio_extract")
         _p(0.12, "命中阶段缓存：复用已提取的 48kHz 原始音轨")
     else:
@@ -292,20 +309,20 @@ def _process_episode(
         except Exception:
             tmp_wav.unlink(missing_ok=True)
             raise
-        atomic_write_json(audio_meta_path, {"audio_key": audio_key, "duration_ms": media_info.duration_ms})
+        atomic_write_json(audio_meta_path, expected_meta)
     stage_timings["stage1_extract_ms"] = int((time.perf_counter() - t0) * 1000)
 
     # Load 48k WAV & build 16k mono + VAD (with cache)
     t_vad = time.perf_counter()
-    sig_full, sr_full = sf.read(str(raw_wav_path), dtype="float64", always_2d=False)
+    sig_full, sr_full = sf.read(str(raw_wav_path), dtype="float32", always_2d=False)
     channels_full = 1 if sig_full.ndim == 1 else sig_full.shape[1]
     audio_16k = to_16k_mono(sig_full, sr_full)
     duration_ms = media_info.duration_ms or int(round(len(sig_full) * 1000.0 / sr_full))
 
     vad_cache_path = ep_cache / f"vad_{audio_key}.json"
-    vad_cached = None if force_recompute else read_json_safe(vad_cache_path)
-    if isinstance(vad_cached, dict) and "vad_spans" in vad_cached:
-        vad_spans = [(int(s), int(e)) for s, e in vad_cached["vad_spans"]]
+    vad_cached = None if force_audio else load_vad_cache(vad_cache_path, duration_ms)
+    if vad_cached is not None:
+        vad_spans = vad_cached
         cache_hits.append("vad")
     else:
         _p(0.18, "执行 Silero VAD 语音活动检测...")
@@ -314,29 +331,23 @@ def _process_episode(
     stage_timings["stage1_vad_ms"] = int((time.perf_counter() - t_vad) * 1000)
 
     # ---- Resolve Mode & Language ----
-    eff_mode = task.resolve_effective_mode()
     req_lang = (
         task.language_override
         if task.language_override in {"zh", "en"}
         else alignment_cfg.language
     )
 
-    if eff_mode == TaskMode.SRT_FIX and not (task.srt_path and Path(task.srt_path).is_file()):
-        raise RuntimeError("当前选择为「修正已有 SRT」模式，但未提供有效的 SRT 字幕文件。")
-    from drama_studio.media.pairing import extract_episode_number
     script_episode = extract_episode_number(task.episode_label) or extract_episode_number(Path(task.video_path).stem)
-    if eff_mode == TaskMode.SCRIPT_MATCH and not (task.script_path and Path(task.script_path).is_file()):
-        raise RuntimeError("当前选择为「文稿匹配」模式，但未提供有效的剧本文稿 (.txt / .md) 文件。")
 
     # ---- Stage 2: ASR Recognition / Script Matching / Existing SRT ----
     t2 = time.perf_counter()
-    raw_cues: list[SubtitleCue] = []
     asr_model_used = ""
     asr_segments: list[ASRSegment] = []
     script_match_res: ScriptMatchResult | None = None
     stage2_anomalies: list[AnomalyItem] = []
     detected_lang = req_lang if req_lang in {"zh", "en"} else "zh"
     source_key = ""
+    strict_script = eff_mode == TaskMode.SCRIPT_MATCH and alignment_cfg.script_text_policy != "balanced"
 
     if eff_mode in {TaskMode.ASR_GENERATE, TaskMode.SCRIPT_MATCH}:
         resolved_asr_id, sel_warns = select_asr_model_id(alignment_cfg.asr_model, req_lang, cache_dir)
@@ -348,13 +359,21 @@ def _process_episode(
                 "profile": alignment_cfg.resource_mode,
                 "lang": req_lang,
                 "enhance": alignment_cfg.enhance_quiet_speech_for_asr,
-                "algo_v": 2,
+                "vad": vad_spans,
+                "algo_v": 3,
             }
         )
         asr_cache_path = ep_cache / f"asr_{asr_key}.json"
         force_asr = force_recompute and stage_action in {"full", "asr_only"}
         cached_asr = None if force_asr else load_asr_cache(asr_cache_path)
 
+        if cached_asr is not None and (
+            not cached_asr.segments
+            or any(s.start_ms < 0 or s.end_ms <= s.start_ms or s.end_ms > duration_ms + 1
+                   or not s.text.strip() for s in cached_asr.segments)
+            or any(a.start_ms > b.start_ms for a, b in zip(cached_asr.segments, cached_asr.segments[1:]))
+        ):
+            cached_asr = None
         if cached_asr is not None:
             asr_res = cached_asr
             cache_hits.append("asr")
@@ -371,13 +390,18 @@ def _process_episode(
                 device=alignment_cfg.device,
                 enhance_quiet_speech=alignment_cfg.enhance_quiet_speech_for_asr,
                 allow_vram_downgrade=alignment_cfg.allow_vram_auto_downgrade,
-                unload_after=True,
+                unload_after=eff_mode != TaskMode.SCRIPT_MATCH,
                 progress_cb=lambda f, m: _p(0.24 + 0.16 * f, m),
             )
             asr_res.warnings = sel_warns + asr_res.warnings
-            save_asr_cache(asr_cache_path, asr_res)
+            if asr_res.segments:
+                save_asr_cache(asr_cache_path, asr_res)
 
         asr_segments = asr_res.segments
+        if not asr_segments and not strict_script:
+            raise ValueError("这条音轨没有识别出对白。请确认所选音轨包含人声，或绑定同集 SRT 后重试。")
+        # A forced preview can change the transcript while the media and model stay unchanged.
+        transcript_hash = stable_param_hash([asdict(s) for s in asr_segments])
         asr_model_used = asr_res.model_used
         detected_lang = req_lang if req_lang in {"zh", "en"} else asr_res.detected_language
         for w_msg in asr_res.warnings:
@@ -395,25 +419,77 @@ def _process_episode(
 
         if eff_mode == TaskMode.SCRIPT_MATCH:
             script_hash = compute_file_hash(task.script_path)
-            sm_key = stable_param_hash({"asr_key": asr_key, "script_hash": script_hash, "threshold": alignment_cfg.min_script_match_confidence,
-                                        "episode": script_episode, "language": req_lang, "parser_version": PARSER_VERSION, "algo_v": 5})
+            script_doc = parse_dialogue_script(task.script_path, language=req_lang, episode=script_episode)
+            if req_lang == "auto" and script_doc.turns:
+                detected_lang = script_doc.language
+            sm_key = stable_param_hash({
+                "asr_key": asr_key, "transcript": transcript_hash, "script_hash": script_hash,
+                "threshold": alignment_cfg.min_script_match_confidence, "episode": script_episode,
+                "language": req_lang, "parser_version": PARSER_VERSION, "algo_v": 15,
+                "wording": alignment_cfg.script_text_policy,
+            })
             sm_cache_path = ep_cache / f"script_match_{sm_key}.json"
             force_sm = force_recompute and stage_action in {"full", "script_match_only"}
             cached_sm = None if force_sm else load_script_match_cache(sm_cache_path)
 
+            if cached_sm is not None and (
+                cached_sm.total_asr_segments != len(asr_segments) or not cached_sm.cues
+                or (cached_sm.timing_cues is not None) != strict_script
+                or (strict_script and (
+                    letters("".join(c.raw_text for c in cached_sm.cues)) != letters("".join(t.raw_line for t in script_doc.turns))
+                    or len(cached_sm.script_anchors) != sum(len(letters(c.raw_text)) for c in cached_sm.cues)
+                ))
+                or any(not c.raw_text.strip() or c.start_ms < 0 or c.end_ms <= c.start_ms
+                       or c.end_ms > duration_ms + 1 for c in cached_sm.cues)
+            ):
+                cached_sm = None
             if cached_sm is not None:
                 script_match_res = cached_sm
                 cache_hits.append("script_match")
                 _p(0.42, "命中阶段缓存：复用 ASR-文稿匹配结果")
             else:
                 _p(0.41, "阶段 2/3 · 解析剧本文稿并执行局部序列匹配...")
-                script_doc = parse_dialogue_script(task.script_path, language=req_lang, episode=script_episode)
-                if req_lang == "auto" and script_doc.turns:
-                    detected_lang = script_doc.language
-                script_match_res = match_asr_to_script(asr_segments, script_doc,
-                                                       min_match_confidence=alignment_cfg.min_script_match_confidence)
-                save_script_match_cache(sm_cache_path, script_match_res)
+                review_failed = False
 
+                def _listen(windows: list[tuple[int, int]]) -> dict[tuple[int, int], str]:
+                    nonlocal review_failed
+                    _p(0.415, f"局部复听 {len(windows)} 处疑似漏字或重叠对白…")
+                    try:
+                        return review_speech_windows(
+                            audio_16k, vad_spans, windows,
+                            cache_dir=cache_dir, model_id=resolved_asr_id, device=alignment_cfg.device,
+                            language=script_doc.language,
+                            enhance_quiet_speech=alignment_cfg.enhance_quiet_speech_for_asr,
+                            allow_vram_downgrade=alignment_cfg.allow_vram_auto_downgrade,
+                            progress_cb=lambda f, m: _p(0.415 + 0.03 * f, f"局部复听 · {m}"),
+                        )
+                    except InterruptedError:
+                        raise
+                    except Exception as exc:
+                        review_failed = True
+                        _p(0.445, f"局部复听失败，保留初次识别结果 · {exc}")
+                        stage2_anomalies.append(AnomalyItem(
+                            AnomalyType.LOW_CONFIDENCE, AnomalySeverity.WARNING, 0, duration_ms, None,
+                            "局部复听未完成，保留初次识别结果。", f"请核对文稿差异或重试。{exc}",
+                        ))
+                        return {}
+
+                can_review = resolved_asr_id.startswith("qwen3_asr_") and asr_model_used.startswith("Qwen3-ASR")
+                if strict_script:
+                    script_match_res = script_first_match(
+                        asr_segments, script_doc, duration_ms, listen=_listen if can_review else None,
+                        min_confidence=alignment_cfg.min_script_match_confidence,
+                    )
+                    project_script_timeline(script_match_res, duration_ms)
+                else:
+                    script_match_res = match_asr_to_script(
+                        asr_segments, script_doc, min_match_confidence=alignment_cfg.min_script_match_confidence,
+                        listen=_listen if can_review else None,
+                    )
+                if not review_failed:
+                    save_script_match_cache(sm_cache_path, script_match_res)
+
+            MODEL_POOL.unload_role("asr")
             raw_cues = deepcopy(script_match_res.cues)
             stage2_anomalies.extend(script_match_res.anomalies)
             source_key = f"sm_{sm_key}"
@@ -428,7 +504,6 @@ def _process_episode(
                           if alignment_cfg.asr_corrections else f"asr_{asr_key}")
     else:
         _p(0.26, "阶段 2/3 · 解析已有 SRT 字幕...")
-        raw_cues = load_srt(task.srt_path)
         if req_lang == "auto" and raw_cues:
             detected_lang = detect_text_language(" ".join(c.raw_text for c in raw_cues))
         srt_hash = compute_file_hash(task.srt_path)
@@ -449,11 +524,13 @@ def _process_episode(
         templates_by_lang,
     )
 
+    match_report = script_match_res.to_report_dict() if script_match_res else {}
     # Early exit if user requested ASR-only or Script-Match-only inspection
     if stage_action in {"asr_only", "script_match_only"}:
         preview_cues = deepcopy(raw_cues)
         for idx_c, c in enumerate(preview_cues, start=1):
             c.index = idx_c
+        bind_review_timeline(match_report, preview_cues, stage2_anomalies)
         empty_report = _build_empty_audio_report(sr_full, channels_full, duration_ms)
         _p(1.0, f"已完成阶段 2（{eff_mode.label_zh}）：共 {len(preview_cues)} 条候选对白，可继续微调或进入精修导出。")
         return PipelineResult(
@@ -473,7 +550,9 @@ def _process_episode(
             detected_language=detected_lang,
             asr_model_used=asr_model_used,
             asr_segments=[asdict(s) for s in asr_segments],
-            script_match_report=script_match_res.to_report_dict() if script_match_res else {},
+            script_match_report=match_report,
+            delivery_qc={"status": "preview", "issues": []},
+            input_stamp=stamp,
             cache_hits=cache_hits,
             stage_timings_ms=stage_timings,
             resource_usage=snapshot_resource_usage(cache_dir, work_dir),
@@ -481,9 +560,16 @@ def _process_episode(
 
     # ---- Stage 3A & 3B: Forced Alignment + DP Semantic Layout ----
     t3_align = time.perf_counter()
+    # Align only words heard in the recording. Missing lines get provisional
+    # times later, so they cannot take acoustic timestamps away from a neighbour.
+    acoustic_cues = raw_cues
+    if script_match_res is not None and script_match_res.timing_cues is not None:
+        acoustic_cues = script_match_res.timing_cues
     align_key = stable_param_hash(
         {
-            "src": source_key,
+            "src": "spoken_timing" if strict_script else source_key,
+            "cues": [asdict(c) for c in acoustic_cues],
+            "vad": vad_spans,
             "audio": audio_key,
             "fallback": alignment_cfg.allow_vad_fallback,
             "global_offset": alignment_cfg.detect_global_offset,
@@ -493,7 +579,7 @@ def _process_episode(
             "script_episode": script_episode,
             "align_models": [model_revision(cache_dir, k) for k in ("qwen3_aligner", "funasr_fa")],
             "lang": detected_lang,
-            "algo_v": 4,
+            "algo_v": 7,
         }
     )
     align_cache_path = ep_cache / f"align_{align_key}.json"
@@ -501,13 +587,20 @@ def _process_episode(
     cached_align = None if force_align else load_forced_align_cache(align_cache_path)
 
     if cached_align is not None:
+        restored = [(c.index, c.raw_text) for w in cached_align.aligned_windows for c in w.cues_snapshot]
+        expected = [(c.index, c.raw_text) for c in acoustic_cues]
+        if (restored != expected or any(
+                w.window_end_ms > duration_ms + 1 or any(ct.end_ms > duration_ms + 1 for ct in w.char_timings)
+                for w in cached_align.aligned_windows)):
+            cached_align = None
+    if cached_align is not None:
         align_stage: ForcedAlignmentStageResult = cached_align
         cache_hits.append("forced_align")
         _p(0.55, f"命中阶段缓存：复用强制对齐结果 ({align_stage.aligner_used})")
     else:
         _p(0.46, f"阶段 3/3 · 执行强制对齐 ({detected_lang.upper()})...")
         align_stage = run_forced_alignment_only(
-            raw_cues=raw_cues,
+            raw_cues=acoustic_cues,
             audio_16k=audio_16k,
             vad_spans=vad_spans,
             duration_ms=duration_ms,
@@ -518,10 +611,18 @@ def _process_episode(
             language=detected_lang,
             apply_script_turns=(eff_mode == TaskMode.SRT_FIX),
             skip_global_offset=(eff_mode != TaskMode.SRT_FIX),
+            prefer_qwen=strict_script,
             unload_after=True,
             progress_cb=lambda f, m: _p(f, m),
         )
-        save_forced_align_cache(align_cache_path, align_stage)
+        if align_stage.cacheable:
+            save_forced_align_cache(align_cache_path, align_stage)
+    if strict_script and script_match_res is not None:
+        _p(0.62, "按分集文稿原文及顺序生成字幕，核对缺音与调序…")
+        projected = project_script_timeline(script_match_res, duration_ms, align_stage)
+        assert projected is not None
+        align_stage = projected
+        raw_cues = deepcopy(script_match_res.cues)
     stage_timings["stage3_align_ms"] = int((time.perf_counter() - t3_align) * 1000)
 
     t3_layout = time.perf_counter()
@@ -529,17 +630,26 @@ def _process_episode(
     layout_key = stable_param_hash(
         {
             "align_key": align_key,
+            "alignment": stable_param_hash(asdict(align_stage)),
+            "source": source_key,
             "tpl": tpl_hash,
             "nlp": alignment_cfg.nlp_backend,
             "fps": media_info.fps_str or media_info.fps,
             "qc_threshold": alignment_cfg.low_confidence_threshold,
-            "layout_algo_v": 4,
+            "layout_algo_v": 5,
         }
     )
     layout_cache_path = ep_cache / f"layout_{layout_key}.json"
     force_layout = force_recompute and stage_action in {"full", "align_only", "relayout_only"}
     cached_layout = None if force_layout else load_layout_cache(layout_cache_path)
 
+    if cached_layout is not None and (
+        not cached_layout.text_integrity_ok
+        or not verify_text_integrity(raw_cues, cached_layout.cues)[0]
+        or any(c.start_ms < 0 or c.start_ms >= c.end_ms or c.end_ms > duration_ms + 1 for c in cached_layout.cues)
+        or any(a.end_ms > b.start_ms for a, b in zip(cached_layout.cues, cached_layout.cues[1:]))
+    ):
+        cached_layout = None
     if cached_layout is not None:
         align_res: AlignmentEngineResult = cached_layout
         cache_hits.append("layout")
@@ -556,7 +666,8 @@ def _process_episode(
             alignment_cfg=alignment_cfg,
             video_fps=media_info.fps or 25.0,
         )
-        save_layout_cache(layout_cache_path, align_res)
+        if align_res.text_integrity_ok:
+            save_layout_cache(layout_cache_path, align_res)
     stage_timings["stage3_layout_ms"] = int((time.perf_counter() - t3_layout) * 1000)
 
     # ---- Stage 3C: Voice Loudness Leveling (48kHz) ----
@@ -571,6 +682,7 @@ def _process_episode(
         {
             "audio_key": audio_key,
             "cues": cues_win_hash,
+            "vad": vad_spans,
             "cfg": audio_cfg_hash,
             "bits": export_cfg.wav_bit_depth,
         }
@@ -580,7 +692,7 @@ def _process_episode(
     force_level = force_recompute and stage_action in {"full", "relevel_only"}
     cached_level = (
         None
-        if force_level or not processed_wav_path.is_file()
+        if force_level or not valid_cached_wav(processed_wav_path, sr_full, export_cfg.wav_bit_depth, frames=len(sig_full))
         else load_leveling_meta_cache(level_meta_path)
     )
 
@@ -630,6 +742,7 @@ def _process_episode(
     sync_verified = sample_exact and (duration_ms <= 0 or abs(sync_diff_ms) <= 80.0)
 
     # Merge anomalies cleanly
+    bind_review_timeline(match_report, align_res.cues, stage2_anomalies)
     all_anomalies: list[AnomalyItem] = list(stage2_anomalies) + list(align_res.anomalies)
     if not sync_verified:
         all_anomalies.insert(
@@ -715,7 +828,8 @@ def _process_episode(
         detected_language=detected_lang,
         asr_model_used=asr_model_used,
         asr_segments=[asdict(s) for s in asr_segments],
-        script_match_report=script_match_res.to_report_dict() if script_match_res else {},
+        script_match_report=match_report,
+        input_stamp=stamp,
         sync_verified=sync_verified,
         sync_diff_ms=sync_diff_ms,
         cache_hits=cache_hits,
@@ -725,6 +839,8 @@ def _process_episode(
 
     # ---- Stage 3E: Export Deliverables ----
     _p(0.88, "阶段 3/3 · 正在导出达芬奇可用文件...")
+    if source_stamp(task) != stamp:
+        raise RuntimeError("处理期间源文件已更新，已停止导出。请等待粗剪和字幕写入完成后重试。")
     eff_export = deepcopy(export_cfg)
     if not eff_export.output_dir:
         eff_export.output_dir = str(Path(task.video_path).parent / "智能修正输出")
@@ -732,5 +848,9 @@ def _process_episode(
 
     # Enforce LRU cache quota protecting current episode cache dir
     prune_stage_cache(work_dir, max_size_mb=cache_max_size_mb, protect_dir=ep_cache)
-    _p(1.0, f"处理完成：输出 {len(result.processed_cues)} 条字幕，异常提示 {len(result.anomalies)} 项。")
+    if progress_cb:
+        status = {"blocked": "交付检查未通过", "awaiting_confirmation": "待核对文稿，暂未导出"}.get(
+            result.delivery_qc.get("status"), "处理完成"
+        )
+        progress_cb(1.0, f"{status} · {len(result.processed_cues)} 条字幕，提示 {len(result.anomalies)} 项。")
     return result

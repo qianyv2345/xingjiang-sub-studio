@@ -97,7 +97,7 @@ def read_xiaolu_context(*, query_live_http: bool = False, timeout_sec: float = 0
 def discover_project_workspace_and_script(
     project_name: str,
     *,
-    projects_root: str | Path = "",
+    projects_root: str | Path = r"D:\2233bf",
     hint_dir: str | Path = "",
 ) -> tuple[str, str]:
     """Find `<projects_root>/<project_name>` and its primary .docx script if present."""

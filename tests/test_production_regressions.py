@@ -1,4 +1,3 @@
-from pathlib import Path
 import subprocess
 import zipfile
 
@@ -12,7 +11,6 @@ from drama_studio.media.ffmpeg_wrapper import (
     find_ffmpeg_binaries,
     probe_media,
 )
-from drama_studio.nlp.document_reader import read_source
 from drama_studio.nlp.review_store import save_decision
 from drama_studio.nlp.script_extractor import extract_script_episodes
 from drama_studio.nlp.script_io import parse_dialogue_script

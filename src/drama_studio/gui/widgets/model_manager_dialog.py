@@ -7,6 +7,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QDialog,
     QFileDialog,
@@ -41,6 +42,7 @@ from drama_studio.cache import clear_stage_cache, get_stage_cache_size_mb
 from drama_studio.config import ConfigStore
 from drama_studio.gui.theme import get_palette
 from drama_studio.gui.widgets.themed_controls import apply_win11_dwm_chrome
+from drama_studio.gui.widgets.studio_controls import button, label
 
 
 class ModelDownloadWorker(QThread):
@@ -72,6 +74,8 @@ class ModelDownloadWorker(QThread):
 class ModelManagerDialog(QDialog):
     """GUI dialog for downloading, verifying, and cleaning AI models and stage cache."""
 
+    transferResult = Signal(str)
+
     def __init__(
         self,
         store: ConfigStore,
@@ -85,9 +89,14 @@ class ModelManagerDialog(QDialog):
         self._worker: ModelDownloadWorker | None = None
         self._last_failed_model_id: str = ""
         self.setWindowTitle("模型下载与硬盘缓存管理")
-        self.resize(1040, 580)
+        self.resize(1110, 650)
         self.setMinimumSize(860, 480)
         self._build_ui()
+        self.prepare(highlight_model_id)
+
+    def prepare(self, highlight_model_id: str):
+        self._highlight_model_id = highlight_model_id
+        self.lbl_hw.setText(self._hardware_summary())
         self.refresh_table()
         pal = get_palette(self.store.preferences.get("theme_mode", "light"))
         apply_win11_dwm_chrome(
@@ -99,11 +108,8 @@ class ModelManagerDialog(QDialog):
             text_hex=pal.text,
         )
 
-    def _build_ui(self) -> None:
-        lay = QVBoxLayout(self)
-        lay.setSpacing(8)
-
-        # Hardware & Disk Banner
+    @staticmethod
+    def _hardware_summary() -> str:
         vram = get_gpu_vram_info()
         ram = get_system_memory_info()
         ram_str = (
@@ -118,39 +124,49 @@ class ModelManagerDialog(QDialog):
             )
         else:
             hw_txt = f"未检测到 CUDA GPU，将使用 CPU 执行 · {ram_str}"
-        self.lbl_hw = QLabel(hw_txt)
+        return hw_txt
+
+    def _build_ui(self) -> None:
+        lay = QVBoxLayout(self)
+        lay.setSpacing(8)
+        lay.addWidget(label("模型与缓存", "PageTitle"))
+        self.lbl_hw = QLabel()
         self.lbl_hw.setObjectName("HardwareBanner")
         self.lbl_hw.setWordWrap(True)
         lay.addWidget(self.lbl_hw)
 
         # Model directory selector
         dir_row = QHBoxLayout()
-        dir_row.addWidget(QLabel("模型存储目录:"))
+        dir_row.addWidget(QLabel("模型位置"))
         self.edit_dir = QLineEdit(self.store.preferences["model_cache_dir"])
         self.edit_dir.setReadOnly(True)
-        btn_dir = QPushButton("更改目录")
-        btn_dir.clicked.connect(self._change_model_dir)
+        self.model_dir_button = button("选择", "folder", style="Slim")
+        self.model_dir_button.clicked.connect(self._change_model_dir)
+        self.edit_dir.textChanged.connect(self.edit_dir.setToolTip)
+        self.edit_dir.setToolTip(self.edit_dir.text())
         self.lbl_model_disk = QLabel("")
         self.lbl_model_disk.setObjectName("MutedLabel")
         self.chk_ms = QCheckBox("优先 ModelScope 镜像")
         self.chk_ms.setChecked(bool(self.store.preferences.get("use_modelscope_mirror", True)))
         self.chk_ms.toggled.connect(self._on_ms_toggled)
         dir_row.addWidget(self.edit_dir, 1)
-        dir_row.addWidget(btn_dir)
+        dir_row.addWidget(self.model_dir_button)
         dir_row.addWidget(self.lbl_model_disk)
         dir_row.addWidget(self.chk_ms)
         lay.addLayout(dir_row)
 
         # Temp stage cache directory selector & cleanup
         cache_row = QHBoxLayout()
-        cache_row.addWidget(QLabel("临时缓存目录:"))
+        cache_row.addWidget(QLabel("任务缓存"))
         self.edit_work_dir = QLineEdit(self.store.preferences["work_cache_dir"])
         self.edit_work_dir.setReadOnly(True)
-        btn_work_dir = QPushButton("更改目录")
+        btn_work_dir = button("选择", "folder", style="Slim")
+        self.edit_work_dir.textChanged.connect(self.edit_work_dir.setToolTip)
+        self.edit_work_dir.setToolTip(self.edit_work_dir.text())
         btn_work_dir.clicked.connect(self._change_work_dir)
         self.lbl_cache_usage = QLabel("")
         self.lbl_cache_usage.setObjectName("MutedLabel")
-        self.btn_clear_cache = QPushButton("清理任务临时缓存")
+        self.btn_clear_cache = button("清理任务缓存", "delete", style="Slim")
         self.btn_clear_cache.clicked.connect(self._clear_work_cache)
         cache_row.addWidget(self.edit_work_dir, 1)
         cache_row.addWidget(btn_work_dir)
@@ -162,6 +178,9 @@ class ModelManagerDialog(QDialog):
         self.table = QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(["模型名称", "预计体积", "安装状态", "适用语言", "用途说明", "操作"])
         self.table.setAlternatingRowColors(True)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setShowGrid(False)
         self.table.setWordWrap(True)
         self.table.verticalHeader().setVisible(False)
@@ -175,6 +194,11 @@ class ModelManagerDialog(QDialog):
         self.table.setColumnWidth(0, 235)
         self.table.setColumnWidth(5, 118)
         lay.addWidget(self.table, 1)
+        self.model_detail = label("", "SoftBanner")
+        self.model_detail.setWordWrap(True)
+        self.model_detail.hide()
+        lay.addWidget(self.model_detail)
+        self.table.currentCellChanged.connect(self._describe_model)
 
         # Download progress & retry bar
         dl_row = QHBoxLayout()
@@ -182,10 +206,11 @@ class ModelManagerDialog(QDialog):
         self.dl_progress.setRange(0, 100)
         self.dl_progress.setValue(0)
         self.dl_progress.setMaximumWidth(260)
+        self.dl_progress.hide()
         self.btn_retry = QPushButton("重试下载")
         self.btn_retry.setVisible(False)
         self.btn_retry.clicked.connect(self._retry_last)
-        self.lbl_status = QLabel("提示：按需下载所需模型（不强制全量下载），软件升级后自动复用已有模型。")
+        self.lbl_status = QLabel("按需下载模型，升级后自动复用。单击列表可查看完整说明。")
         self.lbl_status.setObjectName("MutedLabel")
         self.lbl_status.setWordWrap(True)
         dl_row.addWidget(self.lbl_status, 1)
@@ -195,10 +220,26 @@ class ModelManagerDialog(QDialog):
 
         bottom = QHBoxLayout()
         bottom.addStretch()
-        btn_close = QPushButton("关闭")
-        btn_close.clicked.connect(self.accept)
-        bottom.addWidget(btn_close)
+        self.close_button = button("关闭", style="Slim")
+        self.close_button.clicked.connect(self.accept)
+        bottom.addWidget(self.close_button)
         lay.addLayout(bottom)
+
+    @property
+    def active_download(self) -> ModelDownloadWorker | None:
+        return self._worker if self._worker and self._worker.isRunning() else None
+
+    def _set_downloading(self, busy: bool):
+        for control in (self.table, self.chk_ms, self.model_dir_button, self.btn_retry):
+            control.setEnabled(not busy)
+        self.dl_progress.setVisible(busy)
+        self.close_button.setText("在后台继续" if busy else "关闭")
+
+    def _describe_model(self, row, *_args):
+        specs = list(MODEL_REGISTRY.values())
+        self.model_detail.setVisible(0 <= row < len(specs))
+        if 0 <= row < len(specs):
+            self.model_detail.setText(specs[row].description)
 
     def _cache_dir(self) -> Path:
         return Path(self.store.preferences["model_cache_dir"])
@@ -281,6 +322,9 @@ class ModelManagerDialog(QDialog):
             lang_lbl = "中文 / English" if "en" in spec.languages else "仅中文"
             self.table.setItem(row, 3, QTableWidgetItem(f"{lang_lbl}\n({spec.license_name})"))
             self.table.setItem(row, 4, QTableWidgetItem(spec.description))
+            for column in range(5):
+                item = self.table.item(row, column)
+                item.setToolTip(item.text())
 
             action_w = QWidget()
             action_w.setObjectName("TransparentContainer")
@@ -316,11 +360,12 @@ class ModelManagerDialog(QDialog):
             return
         vram_warn = check_model_vram_risk(model_id)
         if vram_warn:
-            self.lbl_status.setText(f"⚠ {vram_warn}")
+            self.lbl_status.setText(f"显存提醒 · {vram_warn}")
         else:
             self.lbl_status.setText(f"正在准备下载 {model_id}...")
 
         self.btn_retry.setVisible(False)
+        self.lbl_status.setToolTip("")
         self.dl_progress.setValue(0)
         self._worker = ModelDownloadWorker(
             model_id,
@@ -331,7 +376,13 @@ class ModelManagerDialog(QDialog):
         self._worker.progressPct.connect(self.dl_progress.setValue)
         self._worker.finishedOk.connect(self._on_dl_done)
         self._worker.failed.connect(self._on_dl_err)
+        self._worker.finished.connect(self._download_finished)
+        self._set_downloading(True)
         self._worker.start()
+
+    def _download_finished(self):
+        self._set_downloading(False)
+        self.transferResult.emit(self.lbl_status.text())
 
     def _retry_last(self) -> None:
         if self._last_failed_model_id:
@@ -347,8 +398,10 @@ class ModelManagerDialog(QDialog):
     def _on_dl_err(self, model_id: str, err: str) -> None:
         self._last_failed_model_id = model_id
         self.btn_retry.setVisible(True)
-        self.lbl_status.setText(f"下载失败 ({model_id})：{err}")
-        QMessageBox.warning(self, "下载失败", err)
+        self.lbl_status.setText(f"下载失败 · {model_id} · {err[:180]}")
+        self.lbl_status.setToolTip(err)
+        if self.isVisible():
+            QMessageBox.warning(self, "下载失败", err)
         self.refresh_table()
 
     def _delete_model(self, model_id: str) -> None:

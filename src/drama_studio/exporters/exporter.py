@@ -17,6 +17,8 @@ from typing import Callable
 from drama_studio.media.ffmpeg_wrapper import mux_audio_with_video
 from drama_studio.models import ExportConfig, PipelineResult
 from drama_studio.nlp.srt_io import frame_aligned_cues, save_srt
+from drama_studio.nlp.segmenter import verify_text_integrity
+from drama_studio.nlp.transcript_review import confirmation_status, pending_checks, sync_review_issues
 
 
 def build_report_payload(result: PipelineResult) -> dict:
@@ -165,6 +167,24 @@ def export_episode_outputs(
     progress_cb: Callable[[str], None] | None = None,
 ) -> dict[str, str]:
     """Export DaVinci Resolve-ready WAV, SRT, JSON report, and optional remuxed MP4 without overwriting inputs."""
+    report = result.script_match_report
+    if report.get("text_policy") == "strict":
+        sync_review_issues(report, result.anomalies)
+        intact, reason = verify_text_integrity(result.raw_cues, result.processed_cues)
+        if not intact:
+            result.text_integrity_ok = False
+            result.delivery_qc = {"status": "blocked", "issues": [
+                {"level": "block", "code": "text_integrity", "message": f"字幕与分集文稿不一致。{reason}"}
+            ]}
+            result.exported_files = {}
+            return {}
+        result.text_integrity_ok = True
+        if pending_checks(report):
+            result.delivery_qc = confirmation_status(report)
+            result.exported_files = {}
+            if progress_cb:
+                progress_cb("存在缺音或顺序差异，请在文稿对照中试听确认后导出。")
+            return {}
     src_video = Path(result.media_info.path)
     out_dir = Path(export_cfg.output_dir) if export_cfg.output_dir else (src_video.parent / "智能修正输出")
     out_dir.mkdir(parents=True, exist_ok=True)

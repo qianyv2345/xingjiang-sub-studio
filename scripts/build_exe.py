@@ -107,7 +107,7 @@ def build_pyinstaller_cmd(
             )
 
     cmd = [
-        str(pyinstaller_exe),
+        *([str(pyinstaller_exe)] if pyinstaller_exe.is_file() else [sys.executable, "-m", "PyInstaller"]),
         "--noconfirm",
     ]
     if clean:
@@ -370,7 +370,7 @@ def _run_cached_incremental_relink(root: Path) -> int:
     _invalidate_stale_exe_if_icon_changed(root)
 
     cmd = [
-        str(pyinstaller_exe),
+        *([str(pyinstaller_exe)] if pyinstaller_exe.is_file() else [sys.executable, "-m", "PyInstaller"]),
         "--noconfirm",
         "--distpath",
         str(root / "dist"),
@@ -396,7 +396,8 @@ def copy_package_documents(root: Path, output: Path) -> None:
         "vendor/ffmpeg/LICENSE.txt", "docs/开源方案调研与技术选型.md",
         "docs/PROJECT_AUDIT.md", "docs/DEVELOPMENT_PROGRESS.md",
         "docs/SCRIPT_PARSER_RESEARCH.md", "docs/BENCHMARK_RESULTS.md",
-        "docs/INTEGRATION_PROTOCOL.md",
+        "docs/INTEGRATION_PROTOCOL.md", "docs/REPAIR_2026-12-27.md",
+        "docs/STUDIO_1.2.0.md",
     )
     for relative in relative_paths:
         source = root / relative

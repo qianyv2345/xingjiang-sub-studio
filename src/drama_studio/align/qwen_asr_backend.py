@@ -266,8 +266,13 @@ class Qwen3ASRBackend:
                                 allow_vram_downgrade=True,
                                 progress_cb=progress_cb,
                             )
-                            ordered_done = [segments_by_idx[k] for k in sorted(segments_by_idx)]
-                            ordered_done.extend(rem.segments)
+                            # Duration order interleaves completed and pending windows. A silent
+                            # fallback window has no segment, so zip would also shift later cues.
+                            source_order = {w: idx for idx, w in enumerate(windows_ms)}
+                            ordered_done = sorted(
+                                [*segments_by_idx.values(), *rem.segments],
+                                key=lambda seg: source_order[(seg.start_ms, seg.end_ms)],
+                            )
                             warnings_out.extend(rem.warnings)
                             return QwenASRBatchResult(
                                 segments=ordered_done,
@@ -280,7 +285,15 @@ class Qwen3ASRBackend:
                         continue
                     raise
 
-                for (orig_idx, ws, we), tr in zip(valid_items, outs):
+                if len(outs) != len(valid_items):
+                    # An incomplete batch cannot be paired with inputs by position.
+                    if len(valid_items) > 1:
+                        batch_sz = 1
+                        warnings_out.append("识别模型返回的片段数不全，已逐段重新识别。")
+                        continue
+                    _, start, end = valid_items[0]
+                    raise RuntimeError(f"识别模型未完整返回 {start / 1000:.2f}–{end / 1000:.2f} 秒的结果，请重试。")
+                for (orig_idx, ws, we), tr in zip(valid_items, outs, strict=True):
                     txt = (tr.text or "").strip()
                     if _is_hallucinated_text(txt):
                         continue

@@ -20,7 +20,7 @@ from drama_studio.nlp.segmenter import (
     verify_text_integrity,
     width_fits_limit,
 )
-from drama_studio.nlp.srt_io import dumps_srt, load_srt, save_srt
+from drama_studio.nlp.srt_io import load_srt, save_srt
 
 
 def test_punctuation_preserves_decimals_hyphens_and_all_spoken_text() -> None:

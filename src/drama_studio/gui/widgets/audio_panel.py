@@ -1,4 +1,4 @@
-"""Glassmorphism audio leveling controls, KPI cards, collapsible advanced params, and A/B player."""
+"""Shared A/B transport with a separate loudness and leveling inspector."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from pathlib import Path
 import time
 
 import numpy as np
-from PySide6.QtCore import QEasingCurve, QEventLoop, QPropertyAnimation, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEventLoop, Qt, QTimer, QUrl, Signal
 from PySide6.QtMultimedia import (
     QAudioFormat,
     QAudioOutput,
@@ -22,26 +22,63 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QGridLayout,
     QHBoxLayout,
-    QLabel,
     QPushButton,
     QSlider,
     QSpinBox,
+    QStyle,
+    QStyleOptionSlider,
     QVBoxLayout,
     QWidget,
 )
 import soundfile as sf
 
-from drama_studio.gui.widgets.glass_card import GlassCard, KpiCard
+from drama_studio.gui.widgets.glass_card import KpiCard
+from drama_studio.gui.widgets.studio_controls import button, label, rule, set_icon
+from drama_studio.gui.widgets.studio_monitor import StudioMonitor
 from drama_studio.gui.widgets.themed_controls import AnimatedSegmentTrack
 from drama_studio.models import AudioAnalysisReport, AudioLevelingConfig
 
 
 def _fmt_ms(ms: int) -> str:
-    ms = max(0, int(ms))
-    total_s = ms / 1000.0
-    m = int(total_s // 60)
-    s = total_s % 60
-    return f"{m:02d}:{s:04.1f}"
+    minutes, tenths = divmod((max(0, int(ms)) + 50) // 100, 600)
+    return f"{minutes:02d}:{tenths // 10:02d}.{tenths % 10}"
+
+
+class _SeekSlider(QSlider):
+    """Jump directly to the pointer on press, while keeping native keyboard controls."""
+
+    def _move_to(self, event) -> None:
+        option = QStyleOptionSlider()
+        self.initStyleOption(option)
+        bounds = self.style().subControlRect(
+            QStyle.ComplexControl.CC_Slider, option, QStyle.SubControl.SC_SliderHandle, self
+        )
+        span = max(1, self.width() - bounds.width())
+        x = round(event.position().x() - bounds.width() / 2)
+        self.setSliderPosition(QStyle.sliderValueFromPosition(
+            self.minimum(), self.maximum(), x, span, option.upsideDown
+        ))
+        event.accept()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.setSliderDown(True)
+            self._move_to(event)
+        else:
+            super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self.isSliderDown():
+            self._move_to(event)
+        else:
+            super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self.isSliderDown() and event.button() == Qt.MouseButton.LeftButton:
+            self._move_to(event)
+            self.setSliderDown(False)
+        else:
+            super().mouseReleaseEvent(event)
 
 
 class _PcmScrubber:
@@ -205,9 +242,11 @@ class AudioPanel(QWidget):
         self._active_channel: str = "B"
         self._duration_ms: int = 0
         self._pending_seek_ms: int | None = None
+        self._preview_end_ms: int | None = None
         self._resume_after_switch: bool = False
         self._scrubber = _PcmScrubber(self)
-        self._adv_anim: QPropertyAnimation | None = None
+        self.monitor: StudioMonitor | None = None
+        self._video_duration = 0
 
         self.player = QMediaPlayer(self)
         self.audio_out = QAudioOutput(self)
@@ -218,61 +257,74 @@ class AudioPanel(QWidget):
         self.player.mediaStatusChanged.connect(self._on_media_status)
 
         self._build_ui()
+        self.player.playbackStateChanged.connect(
+            lambda state: self._set_playing(state == QMediaPlayer.PlaybackState.PlayingState)
+        )
         self.set_config(self._cfg, emit_signal=False)
 
     def _build_ui(self) -> None:
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(8)
+        lay.setContentsMargins(12, 5, 12, 9)
+        lay.setSpacing(4)
+        seek = QHBoxLayout()
+        seek.setSpacing(12)
+        self.seek_slider = _SeekSlider(Qt.Orientation.Horizontal)
+        self.seek_slider.setRange(0, 1000)
+        self.seek_slider.setAccessibleName("预览进度")
+        self.seek_slider.setToolTip("单击或拖动定位，处理后可以边拖边听")
+        self.seek_slider.actionTriggered.connect(lambda _: self._on_slider_moved(self.seek_slider.sliderPosition()))
+        self.seek_slider.sliderReleased.connect(self._scrubber.stop)
+        self.lbl_time = label("00:00.0 / 00:00.0", "MonoTimeLabel")
+        seek.addWidget(self.lbl_time)
+        seek.addWidget(self.seek_slider, 1)
+        lay.addLayout(seek)
 
-        # --- Card 1: A/B Player Bar + Mode Presets ---
-        top_card = GlassCard()
-        top_card.body().setSpacing(8)
-
-        # Row 1: Player Transport & A/B Switch
-        p_lay = QHBoxLayout()
-        p_lay.setSpacing(8)
-        self.btn_play = QPushButton("▶ 试听")
-        self.btn_play.setMinimumWidth(80)
-        self.btn_play.setToolTip("播放 / 暂停试听 (快捷键: 空格 Space)")
-        self.btn_stop = QPushButton("■")
-        self.btn_stop.setMaximumWidth(36)
-        self.btn_stop.setToolTip("停止试听")
+        transport = QHBoxLayout()
+        transport.setSpacing(4)
+        self.btn_prev = button("", "prev", "上一条字幕  Alt+↑")
+        self.btn_play = button("", "play", "播放或暂停  空格", style="TransportPlay", tone="white")
+        self.btn_play.setFixedSize(34, 34)
+        self.btn_next = button("", "next", "下一条字幕  Alt+↓")
+        self.btn_stop = button("", "stop", "停止并回到开头", size=15)
+        self.btn_mute = button("", "sound", "静音预览", size=17)
+        self.btn_mute.setCheckable(True)
+        self.btn_mute.toggled.connect(self._mute)
         self.btn_play.clicked.connect(self.toggle_play)
         self.btn_stop.clicked.connect(self.stop_audio)
-
-        ab_track = AnimatedSegmentTrack()
-        self.btn_mode_a = QPushButton("A · 原片")
-        self.btn_mode_b = QPushButton("B · 均衡后")
+        for item in (self.btn_prev, self.btn_play, self.btn_next, self.btn_stop):
+            transport.addWidget(item)
+        transport.addStretch()
+        self.ab_track = AnimatedSegmentTrack()
+        self.btn_mode_a = QPushButton("A  原声")
+        self.btn_mode_b = QPushButton("B  均衡")
         self.ab_group = QButtonGroup(self)
         self.ab_group.setExclusive(True)
-        self.ab_group.addButton(self.btn_mode_a, 0)
-        self.ab_group.addButton(self.btn_mode_b, 1)
+        for i, item in enumerate((self.btn_mode_a, self.btn_mode_b)):
+            self.ab_group.addButton(item, i)
+            self.ab_track.add_segment(item)
         self.btn_mode_b.setChecked(True)
-        ab_track.add_segment(self.btn_mode_a)
-        ab_track.add_segment(self.btn_mode_b)
         self.btn_mode_a.clicked.connect(lambda: self.switch_ab("A"))
         self.btn_mode_b.clicked.connect(lambda: self.switch_ab("B"))
+        self.ab_track.setToolTip("在相同位置切换试听原声与均衡后的人声")
+        transport.addWidget(self.btn_mute)
+        transport.addWidget(self.ab_track)
+        lay.addLayout(transport)
 
-        self.seek_slider = QSlider(Qt.Orientation.Horizontal)
-        self.seek_slider.setRange(0, 1000)
-        self.seek_slider.setToolTip("拖动可实时有声预览音频与字幕")
-        self.seek_slider.sliderMoved.connect(self._on_slider_moved)
-        self.seek_slider.sliderReleased.connect(self._scrubber.stop)
-        self.lbl_time = QLabel("00:00.0 / 00:00.0")
-        self.lbl_time.setObjectName("MonoTimeLabel")
-
-        p_lay.addWidget(self.btn_play)
-        p_lay.addWidget(self.btn_stop)
-        p_lay.addWidget(ab_track)
-        p_lay.addWidget(self.seek_slider, 1)
-        p_lay.addWidget(self.lbl_time)
-        top_card.body().addLayout(p_lay)
-
-        # Row 2: Mode Segmented Track + Relevel + Collapsible Advanced Toggle
-        mode_row = QHBoxLayout()
-        mode_row.setSpacing(8)
-        mode_row.addWidget(QLabel("人声均衡:"))
+        # Settings reparent into the inspector. Playback controls stay under the movie.
+        self.settings_widget = QWidget(self)
+        self.settings_widget.hide()
+        settings = QVBoxLayout(self.settings_widget)
+        settings.setContentsMargins(17, 14, 17, 12)
+        settings.setSpacing(12)
+        head = QHBoxLayout()
+        self.mode_label = label("人声均衡", "SectionTitle")
+        head.addWidget(self.mode_label)
+        head.addStretch()
+        self.btn_relevel = button("重新均衡本集", "refresh", "用当前参数重新处理选中的音频",
+                                  style="SoftAction", tone="accent")
+        self.btn_relevel.clicked.connect(self.relevelRequested.emit)
+        head.addWidget(self.btn_relevel)
+        settings.addLayout(head)
 
         mode_track = AnimatedSegmentTrack()
         self.btn_light = QPushButton("轻度")
@@ -292,37 +344,24 @@ class AudioPanel(QWidget):
         self.btn_std.clicked.connect(lambda: self._apply_preset("standard"))
         self.btn_strong.clicked.connect(lambda: self._apply_preset("strong"))
 
-        self.btn_adv_toggle = QPushButton("高级参数 ▾")
-        self.btn_adv_toggle.setObjectName("TogglePill")
-        self.btn_adv_toggle.setCheckable(True)
-        self.btn_adv_toggle.toggled.connect(self._toggle_advanced)
-
-        self.btn_kpi_toggle = QPushButton("响度仪表 ▴")
-        self.btn_kpi_toggle.setObjectName("TogglePill")
-        self.btn_kpi_toggle.setCheckable(True)
+        settings.addWidget(mode_track)
+        options = QHBoxLayout()
+        options.setSpacing(8)
+        self.btn_adv_toggle = button("高级参数", "sliders")
+        self.btn_kpi_toggle = button("响度仪表", "mix")
+        for toggle in (self.btn_kpi_toggle, self.btn_adv_toggle):
+            toggle.setCheckable(True)
+            options.addWidget(toggle)
+        options.addStretch()
         self.btn_kpi_toggle.setChecked(True)
-        self.btn_kpi_toggle.setToolTip("折叠或展开下方的 4 项人声响度统计卡片")
-        self.btn_kpi_toggle.toggled.connect(self._toggle_kpi_cards)
-
-        self.btn_relevel = QPushButton("重新应用均衡曲线")
-        self.btn_relevel.setObjectName("SuccessButton")
-        self.btn_relevel.clicked.connect(self.relevelRequested.emit)
-
-        mode_row.addWidget(mode_track)
-        mode_row.addWidget(self.btn_adv_toggle)
-        mode_row.addWidget(self.btn_kpi_toggle)
-        mode_row.addStretch()
-        mode_row.addWidget(self.btn_relevel)
-        top_card.body().addLayout(mode_row)
-
-        # Collapsible Advanced Panel with smooth height reveal & generous spinbox height
+        settings.addLayout(options)
         self.adv_widget = QWidget()
-        self.adv_widget.setMaximumHeight(0)
-        self.adv_widget.setVisible(False)
         adv_grid = QGridLayout(self.adv_widget)
-        adv_grid.setContentsMargins(0, 4, 0, 0)
-        adv_grid.setHorizontalSpacing(10)
-        adv_grid.setVerticalSpacing(5)
+        adv_grid.setContentsMargins(0, 2, 0, 0)
+        adv_grid.setHorizontalSpacing(9)
+        adv_grid.setVerticalSpacing(8)
+        adv_grid.setColumnStretch(1, 1)
+        adv_grid.setColumnStretch(3, 1)
 
         self.spin_target_lufs = QDoubleSpinBox()
         self.spin_target_lufs.setRange(-26.0, -10.0)
@@ -375,78 +414,75 @@ class AudioPanel(QWidget):
             w.valueChanged.connect(self._on_param_edited)
         self.chk_sub_win.toggled.connect(self._on_param_edited)
 
-        adv_grid.addWidget(QLabel("目标响度:"), 0, 0)
-        adv_grid.addWidget(self.spin_target_lufs, 0, 1)
-        adv_grid.addWidget(QLabel("峰值上限:"), 0, 2)
-        adv_grid.addWidget(self.spin_peak_ceil, 0, 3)
-        adv_grid.addWidget(QLabel("最大提升:"), 0, 4)
-        adv_grid.addWidget(self.spin_max_boost, 0, 5)
-        adv_grid.setColumnStretch(6, 1)
+        fields = (
+            ("目标响度", self.spin_target_lufs), ("峰值上限", self.spin_peak_ceil),
+            ("最大提升", self.spin_max_boost), ("情绪保留", self.spin_emotion),
+            ("底噪门限", self.spin_gate), ("高通滤波", self.spin_hp),
+            ("整体增益", self.spin_global_gain),
+        )
+        for i, (text, control) in enumerate(fields):
+            row, col = divmod(i, 2)
+            adv_grid.addWidget(label(text), row, col * 2)
+            adv_grid.addWidget(control, row, col * 2 + 1)
+        adv_grid.addWidget(self.chk_denoise, 3, 2, 1, 2)
+        adv_grid.addWidget(self.chk_presence, 4, 0, 1, 2)
+        adv_grid.addWidget(self.chk_sub_win, 5, 0, 1, 4)
+        settings.addWidget(self.adv_widget)
+        self.adv_widget.hide()
+        self.btn_adv_toggle.toggled.connect(self.adv_widget.setVisible)
 
-        adv_grid.addWidget(QLabel("情绪保留:"), 1, 0)
-        adv_grid.addWidget(self.spin_emotion, 1, 1)
-        adv_grid.addWidget(QLabel("底噪门限:"), 1, 2)
-        adv_grid.addWidget(self.spin_gate, 1, 3)
-        adv_grid.addWidget(QLabel("高通滤波:"), 1, 4)
-        adv_grid.addWidget(self.spin_hp, 1, 5)
-        adv_grid.addWidget(self.chk_sub_win, 1, 6, 1, 2)
-        adv_grid.addWidget(QLabel("整体增益"), 2, 0)
-        adv_grid.addWidget(self.spin_global_gain, 2, 1)
-        adv_grid.addWidget(self.chk_denoise, 2, 2, 1, 2)
-        adv_grid.addWidget(self.chk_presence, 2, 4, 1, 2)
-        top_card.body().addWidget(self.adv_widget)
-
-        lay.addWidget(top_card)
-
-        # --- Row 2: Collapsible 4 KPI Glass Cards (Aurora Dashboard Style) ---
         self.kpi_container = QWidget()
-        self.kpi_container.setObjectName("TransparentContainer")
-        kpi_row = QHBoxLayout(self.kpi_container)
-        kpi_row.setContentsMargins(0, 0, 0, 0)
-        kpi_row.setSpacing(6)
-        self.kpi_before = KpiCard("原片综合响度", "-", "短时区间 -")
-        self.kpi_after = KpiCard("均衡后响度", "-", "目标 -16 LUFS", accent=True)
-        self.kpi_lra = KpiCard("动态范围 LRA", "-", "语音占比 -")
-        self.kpi_peak = KpiCard("真峰值 True Peak", "-", "增益范围 -")
-        for k in (self.kpi_before, self.kpi_after, self.kpi_lra, self.kpi_peak):
-            kpi_row.addWidget(k, 1)
-        lay.addWidget(self.kpi_container)
+        grid = QGridLayout(self.kpi_container)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(9)
+        self.kpi_before = KpiCard("原声响度", "—", "短时区间 —")
+        self.kpi_after = KpiCard("均衡后响度", "—", "目标 -16 LUFS", accent=True)
+        self.kpi_lra = KpiCard("动态范围", "—", "语音占比 —")
+        self.kpi_peak = KpiCard("真峰值", "—", "增益范围 —")
+        for i, item in enumerate((self.kpi_before, self.kpi_after, self.kpi_lra, self.kpi_peak)):
+            grid.addWidget(item, i // 2, i % 2)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        settings.addWidget(self.kpi_container)
+        self.btn_kpi_toggle.toggled.connect(self.kpi_container.setVisible)
+        settings.addWidget(rule())
+        tip = label("用画面下方的 A / B 按钮对比原声与均衡效果。双击增益曲线可添加手动节点。")
+        tip.setWordWrap(True)
+        settings.addWidget(tip)
+        settings.addStretch()
 
-    def _toggle_kpi_cards(self, checked: bool) -> None:
-        self.btn_kpi_toggle.setText("响度仪表 ▴" if checked else "响度仪表 ▾")
-        self.kpi_container.setVisible(checked)
+    def attach_monitor(self, monitor: StudioMonitor) -> None:
+        self.monitor = monitor
+        monitor.originalPosition.connect(self._on_player_pos)
+        monitor.originalPlaying.connect(self._set_playing)
+        monitor.originalDuration.connect(self.set_video_duration)
+        monitor.toggleRequested.connect(self.toggle_play)
 
-    def _toggle_advanced(self, checked: bool) -> None:
-        self.btn_adv_toggle.setText("高级参数 ▴" if checked else "高级参数 ▾")
-        if self._adv_anim is not None:
-            self._adv_anim.stop()
+    def set_video_duration(self, duration: int) -> None:
+        self._video_duration = max(0, duration)
+        if self.player.source().isEmpty():
+            self._on_player_dur(self._video_duration)
 
-        if checked:
-            self.adv_widget.setVisible(True)
-            self.adv_widget.setMaximumHeight(16777215)
-            end_h = max(72, self.adv_widget.sizeHint().height())
-            self.adv_widget.setMaximumHeight(0)
-            start_h = 0
-        else:
-            start_h = max(0, self.adv_widget.height())
-            end_h = 0
+    def _mute(self, muted: bool) -> None:
+        self.audio_out.setMuted(muted)
+        if self.monitor:
+            self.monitor.set_muted(muted)
+        if muted:
+            self._scrubber.stop()
+        set_icon(self.btn_mute, "mute" if muted else "sound")
+        self.btn_mute.setToolTip("恢复预览声音" if muted else "静音预览")
 
-        anim = QPropertyAnimation(self.adv_widget, b"maximumHeight", self)
-        anim.setDuration(165)
-        anim.setStartValue(start_h)
-        anim.setEndValue(end_h)
-        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+    def _set_playing(self, playing: bool) -> None:
+        set_icon(self.btn_play, "pause" if playing else "play", tone="white")
+        self.btn_play.setAccessibleName("暂停" if playing else "播放")
 
-        def _done() -> None:
-            if self.btn_adv_toggle.isChecked():
-                self.adv_widget.setMaximumHeight(16777215)
-            else:
-                self.adv_widget.setVisible(False)
-                self.adv_widget.setMaximumHeight(0)
-
-        anim.finished.connect(_done)
-        anim.start()
-        self._adv_anim = anim
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if hasattr(self, "ab_track"):
+            small = self.width() < 364
+            self.btn_mode_a.setText("A" if small else "A  原声")
+            self.btn_mode_b.setText("B" if small else "B  均衡")
+            self.btn_stop.setVisible(self.width() >= 302)
 
     def current_config(self) -> AudioLevelingConfig:
         return deepcopy(self._cfg)
@@ -494,14 +530,25 @@ class AudioPanel(QWidget):
         self.configChanged.emit(self.current_config())
 
     def _active_wav_path(self) -> str:
-        target = self._proc_wav if (self._active_channel == "B" and self._proc_wav) else self._raw_wav
-        return target if (target and Path(target).is_file()) else ""
+        sources = (self._proc_wav, self._raw_wav) if self._active_channel == "B" else (self._raw_wav, self._proc_wav)
+        return next((p for p in sources if p and Path(p).is_file()), "")
 
     def set_audio_sources(self, raw_wav: str, processed_wav: str, report: AudioAnalysisReport | None) -> None:
         self._scrubber.invalidate_cache()
+        self._preview_end_ms = self._pending_seek_ms = None
+        self._resume_after_switch = False
         self.player.stop()
+        self._set_playing(False)
         self._raw_wav = raw_wav
         self._proc_wav = processed_wav
+        raw_available = bool(raw_wav and Path(raw_wav).is_file())
+        processed_available = bool(processed_wav and Path(processed_wav).is_file())
+        self.btn_mode_a.setEnabled(raw_available)
+        self.btn_mode_b.setEnabled(processed_available)
+        # A disabled parent during a batch does not mean that a track is missing.
+        if raw_available != processed_available:
+            self._active_channel = "A" if raw_available else "B"
+        self._sync_ab_buttons()
         if report:
             self.kpi_before.set_metric(
                 f"{report.before_lufs:.1f} LUFS",
@@ -531,23 +578,35 @@ class AudioPanel(QWidget):
             self._scrubber.load_file(target)
         else:
             self.player.setSource(QUrl())
+            self._on_player_dur(self._video_duration)
+            self._on_player_pos(0)
+        self.ab_track.setVisible(bool(target))
+
+    def _sync_ab_buttons(self) -> None:
+        (self.btn_mode_b if self._active_channel == "B" else self.btn_mode_a).setChecked(True)
 
     def switch_ab(self, channel: str) -> None:
-        if channel == self._active_channel:
+        target = {"A": self._raw_wav, "B": self._proc_wav}.get(channel)
+        if channel == self._active_channel or not target or not Path(target).is_file():
+            self._sync_ab_buttons()
             return
         self._scrubber.stop()
         self._active_channel = channel
-        target = self._proc_wav if channel == "B" else self._raw_wav
-        if not target or not Path(target).is_file():
+        self._sync_ab_buttons()
+        url = QUrl.fromLocalFile(target)
+        if self.player.source() == url:
             return
-        cur_pos = self.player.position()
-        was_playing = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
-        self._pending_seek_ms = cur_pos
-        self._resume_after_switch = was_playing
-        self.player.setSource(QUrl.fromLocalFile(target))
+        # Rapid A/B switches can occur before the previous file finished loading.
+        if self._pending_seek_ms is None:
+            self._pending_seek_ms = self.player.position()
+        self._resume_after_switch |= self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        self.player.setSource(url)
         self._scrubber.load_file(target)
 
     def _on_media_status(self, status: QMediaPlayer.MediaStatus) -> None:
+        if status == QMediaPlayer.MediaStatus.EndOfMedia:
+            self._preview_end_ms = None
+            self._set_playing(False)
         if status == QMediaPlayer.MediaStatus.LoadedMedia and self._pending_seek_ms is not None:
             pos = self._pending_seek_ms
             resume = self._resume_after_switch
@@ -556,44 +615,103 @@ class AudioPanel(QWidget):
             self.player.setPosition(pos)
             if resume:
                 self.player.play()
-                self.btn_play.setText("⏸ 暂停")
+                self._set_playing(True)
+
+    def play_interval(self, start_ms: int, end_ms: int) -> None:
+        """Audition a bounded excerpt without altering the mix or system volume."""
+        if end_ms <= start_ms:
+            return
+        self._scrubber.stop()
+        # A transcript review should start with the original recording. The
+        # operator can still switch to B during playback for comparison.
+        if self._raw_wav and Path(self._raw_wav).is_file():
+            self._active_channel = "A"
+            self.btn_mode_a.setChecked(True)
+        target = self._active_wav_path()
+        if not target:
+            if self.monitor and self.monitor.standalone:
+                self._preview_end_ms = end_ms
+                self.monitor.play_from(start_ms)
+            return
+        self._preview_end_ms = end_ms
+        if self.player.source() != QUrl.fromLocalFile(target):
+            self._pending_seek_ms = max(0, start_ms)
+            self._resume_after_switch = True
+            self.player.setSource(QUrl.fromLocalFile(target))
+            self._scrubber.load_file(target)
+            return
+        if self.player.mediaStatus() == QMediaPlayer.MediaStatus.LoadingMedia:
+            self._pending_seek_ms = max(0, start_ms)
+            self._resume_after_switch = True
+            return
+        self.player.setPosition(max(0, start_ms))
+        self.player.play()
+        self._set_playing(True)
 
     def toggle_play(self) -> None:
+        if not self.isEnabled():
+            return
+        self._preview_end_ms = None
         self._scrubber.stop()
         if not self.player.source().isValid():
             target = self._active_wav_path()
             if target:
                 self.player.setSource(QUrl.fromLocalFile(target))
             else:
+                if self.monitor and self.monitor.standalone:
+                    self.monitor.toggle_original()
                 return
         if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
             self.player.pause()
-            self.btn_play.setText("▶ 试听")
+            self._set_playing(False)
         else:
             self.player.play()
-            self.btn_play.setText("⏸ 暂停")
+            self._set_playing(True)
 
     def _toggle_play(self) -> None:
         self.toggle_play()
 
     def stop_audio(self) -> None:
+        self._preview_end_ms = self._pending_seek_ms = None
+        self._resume_after_switch = False
         self._scrubber.stop()
         self.player.stop()
-        self.btn_play.setText("▶ 试听")
+        if self.monitor:
+            self.monitor.stop_original()
+        self._set_playing(False)
 
     def release_sources(self) -> None:
         """Stop playback and release file handles held by QMediaPlayer on Windows."""
         self._scrubber.invalidate_cache()
+        self._preview_end_ms = self._pending_seek_ms = None
+        self._resume_after_switch = False
         self.player.stop()
+        self._set_playing(False)
         self.player.setSource(QUrl())
-        self.btn_play.setText("▶ 试听")
+        if self.monitor:
+            self.monitor.release()
+        self._raw_wav = self._proc_wav = ""
         app = QApplication.instance()
         if app is not None:
             app.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
 
     def seek_to_ms(self, ms: int) -> None:
+        if self._preview_end_ms is not None:
+            self.player.pause()
+            if self.monitor:
+                self.monitor.pause_original()
+            self._set_playing(False)
+            self._preview_end_ms = self._pending_seek_ms = None
+            self._resume_after_switch = False
         clamped = max(0, min(self._duration_ms, ms) if self._duration_ms > 0 else ms)
-        self.player.setPosition(clamped)
+        if self.monitor and self.monitor.standalone:
+            self.monitor.seek(clamped)
+        else:
+            if self.player.mediaStatus() == QMediaPlayer.MediaStatus.LoadingMedia:
+                self._pending_seek_ms = clamped
+            self.player.setPosition(clamped)
+            if self.monitor and self.monitor.position_ms != clamped:
+                self.monitor.seek(clamped)
         if self._duration_ms > 0 and not self.seek_slider.isSliderDown():
             self.seek_slider.setValue(int(round(clamped * 1000.0 / self._duration_ms)))
         self.lbl_time.setText(f"{_fmt_ms(clamped)} / {_fmt_ms(self._duration_ms)}")
@@ -603,7 +721,7 @@ class AudioPanel(QWidget):
         clamped = max(0, min(self._duration_ms, ms) if self._duration_ms > 0 else ms)
         self.seek_to_ms(clamped)
         self.playheadScrubbed.emit(clamped)
-        if self.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+        if not self.btn_mute.isChecked() and self.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
             target = self._active_wav_path()
             if target:
                 self._scrubber.play_grain(clamped, target)
@@ -613,14 +731,20 @@ class AudioPanel(QWidget):
             return
         ms = int(round(val * self._duration_ms / 1000.0))
         self.scrub_to_ms(ms)
-        self.playheadUpdated.emit(ms)
 
     def _on_player_pos(self, pos_ms: int) -> None:
+        if self._preview_end_ms is not None and pos_ms >= self._preview_end_ms:
+            self._preview_end_ms = None
+            if self.monitor:
+                self.monitor.pause_original()
+            self.player.pause()
+            self._set_playing(False)
         if self._duration_ms > 0 and not self.seek_slider.isSliderDown():
             self.seek_slider.setValue(int(round(pos_ms * 1000.0 / self._duration_ms)))
         self.lbl_time.setText(f"{_fmt_ms(pos_ms)} / {_fmt_ms(self._duration_ms)}")
         self.playheadUpdated.emit(pos_ms)
 
     def _on_player_dur(self, dur_ms: int) -> None:
-        self._duration_ms = max(0, dur_ms)
-        self.lbl_time.setText(f"{_fmt_ms(self.player.position())} / {_fmt_ms(self._duration_ms)}")
+        self._duration_ms = max(0, dur_ms or self._video_duration)
+        pos = self.monitor.position_ms if self.monitor and self.monitor.standalone else self.player.position()
+        self.lbl_time.setText(f"{_fmt_ms(pos)} / {_fmt_ms(self._duration_ms)}")

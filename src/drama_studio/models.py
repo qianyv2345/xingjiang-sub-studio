@@ -62,6 +62,7 @@ class AnomalyType(str, Enum):
     HIGH_BGM_RISK = "high_bgm_risk"
     OVER_COMPRESSED_RISK = "over_compressed_risk"
     AV_OFFSET_WARNING = "av_offset_warning"
+    SCRIPT_CORRECTION = "script_correction"
     SCRIPT_EXTRA_AUDIO = "script_extra_audio"
     SCRIPT_MISSING_LINE = "script_missing_line"
     SCRIPT_DUPLICATE_LINE = "script_duplicate_line"
@@ -253,7 +254,7 @@ class SubtitleTemplate:
             name="横屏短剧默认 (16:9)",
             aspect_preset="16:9",
             language="zh",
-            max_chars_per_line=20,
+            max_chars_per_line=15,
             max_lines=1,
             min_words_line1=1,
             min_words_line2=2,
@@ -283,11 +284,11 @@ class SubtitleTemplate:
     def preset_english_default(cls) -> SubtitleTemplate:
         return cls(
             template_id="preset_en_default",
-            name="英文标准字幕 (26字符 · 2行)",
+            name="英文横屏字幕 (16:9)",
             aspect_preset="16:9",
             language="en",
-            max_chars_per_line=26,
-            max_lines=2,
+            max_chars_per_line=40,
+            max_lines=1,
             min_words_line1=1,
             min_words_line2=2,
             balance_two_lines=True,
@@ -316,10 +317,10 @@ class SubtitleTemplate:
     def preset_english_portrait(cls) -> SubtitleTemplate:
         return cls(
             template_id="preset_en_portrait",
-            name="英文竖屏字幕 (22字符 · 2行)",
+            name="英文竖屏字幕 (9:16)",
             aspect_preset="9:16",
             language="en",
-            max_chars_per_line=22,
+            max_chars_per_line=28,
             max_lines=2,
             min_words_line1=1,
             min_words_line2=2,
@@ -344,6 +345,12 @@ class SubtitleTemplate:
             auto_split_long=True,
             is_builtin=True,
         )
+
+    @classmethod
+    def for_layout(cls, language: str, aspect: str) -> SubtitleTemplate:
+        if language == "en":
+            return cls.preset_english_portrait() if aspect == "9:16" else cls.preset_english_default()
+        return cls.preset_landscape_16_9() if aspect == "16:9" else cls.preset_portrait_9_16()
 
     def clone(self, new_name: str | None = None, template_id: str | None = None) -> SubtitleTemplate:
         data = asdict(self)
@@ -518,6 +525,7 @@ class AlignmentConfig:
     enhance_quiet_speech_for_asr: bool = True
     allow_vram_auto_downgrade: bool = True
     allow_vad_fallback: bool = False
+    script_text_policy: Literal["strict", "balanced"] = "strict"
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AlignmentConfig:
@@ -567,6 +575,10 @@ class EpisodeTask:
     status_message: str = "等待处理"
     error_message: str = ""
     stage_status: dict[str, str] = field(default_factory=dict)
+    confirmed_srt_path: str = ""
+    confirmed_script_path: str = ""
+    qc_status: str = ""
+    source_stamp: str = ""
 
     def resolve_effective_mode(self) -> TaskMode:
         """Determine effective processing mode from user choice or available inputs."""
@@ -725,6 +737,7 @@ class PipelineResult:
     asr_model_used: str = ""
     asr_segments: list[dict[str, Any]] = field(default_factory=list)
     script_match_report: dict[str, Any] = field(default_factory=dict)
+    input_stamp: str = ""
     delivery_qc: dict[str, Any] = field(default_factory=dict)
     sync_verified: bool = True
     sync_diff_ms: float = 0.0
