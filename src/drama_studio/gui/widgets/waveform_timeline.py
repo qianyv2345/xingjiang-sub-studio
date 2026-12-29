@@ -20,15 +20,19 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QFrame,
+    QMenu,
     QSlider,
     QScrollBar,
     QWidget,
 )
 
 from drama_studio.gui.theme import get_palette
-from drama_studio.gui.widgets.studio_controls import button, label, rule
+from drama_studio.gui.widgets.studio_controls import button, label, menu_button, rule
 from drama_studio.gui.widgets.workbench import column
 from drama_studio.models import AnomalyItem, ManualGainPoint, SubtitleCue
+
+
+_MAX_ZOOM = 1600.0
 
 
 def _wave_color(dark: bool):
@@ -78,10 +82,13 @@ class TimelineCanvas(QWidget):
         self.show_gain = True
         self.review_markers: list[dict] = []
         self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self._press_x = 0.0
 
         self.duration_ms: int = 0
         self.view_start_ms: int = 0
         self.px_per_sec: float = 95.0
+        self.fps = 25.0
         self.playhead_ms: int = 0
 
         self.wf_times_ms: list[int] = []
@@ -175,7 +182,7 @@ class TimelineCanvas(QWidget):
                 x = self.width() / 2
         anchor = self._x_to_ms(x)
         minimum = min(18.0, self._fit_scale())
-        self.px_per_sec = max(minimum, min(max(600.0, self._fit_scale() * 1.1), self.px_per_sec * factor))
+        self.px_per_sec = max(minimum, min(max(_MAX_ZOOM, self._fit_scale() * 1.1), self.px_per_sec * factor))
         self.fitted = self.px_per_sec <= self._fit_scale() and self._fit_scale() <= 18.0
         self.view_start_ms = anchor - int(round(x * 1000.0 / self.px_per_sec))
         self._constrain()
@@ -203,14 +210,15 @@ class TimelineCanvas(QWidget):
         self.gain_times_ms = gain_times_ms
         self.gain_db = gain_db
         self.vad_spans_ms = vad_spans_ms
-        self.cues = deepcopy(cues)
-        self._starts = [cue.start_ms for cue in cues]
+        self.set_cues(cues)
         self.anomalies = list(anomalies)
         self.manual_points = deepcopy(manual_points)
         self.viewChanged.emit()
         self.update()
 
     def set_cues(self, cues: list[SubtitleCue]) -> None:
+        if self._drag_mode.startswith("cue_"):
+            self._drag_mode = ""
         self.cues = deepcopy(cues)
         self._starts = [cue.start_ms for cue in cues]
         self.update()
@@ -220,6 +228,11 @@ class TimelineCanvas(QWidget):
         if 0 <= i < len(self.cues) and self.cues[i].start_ms <= ms < self.cues[i].end_ms:
             return i
         return -1
+
+    def restore_selection(self) -> int:
+        hit = self.cue_at(self.playhead_ms)
+        self.set_selected_cue(hit if hit >= 0 else min(self.selected_cue_idx, len(self.cues) - 1))
+        return hit
 
     def set_manual_points(self, pts: list[ManualGainPoint]) -> None:
         self.manual_points = deepcopy(pts)
@@ -248,7 +261,7 @@ class TimelineCanvas(QWidget):
     def _visible_duration_ms(self) -> int:
         if self.px_per_sec <= 0:
             return 10000
-        return max(500, int(round(self.width() * 1000.0 / self.px_per_sec)))
+        return max(1, int(round(self.width() * 1000.0 / self.px_per_sec)))
 
     def _ms_to_x(self, ms: int) -> float:
         return (ms - self.view_start_ms) * self.px_per_sec / 1000.0
@@ -329,10 +342,19 @@ class TimelineCanvas(QWidget):
         font = QFont("Consolas")
         font.setPixelSize(11)
         p.setFont(font)
+        # At editing zoom, the short ruler marks represent actual frames.
+        show_frames = self.fps > 0 and self.px_per_sec / self.fps >= 9
+        if show_frames:
+            p.setPen(tick_col)
+            first = ceil(self.view_start_ms * self.fps / 1000)
+            last = int(min(vis_end_ms, self.duration_ms) * self.fps / 1000)
+            for frame in range(first, last + 1):
+                xx = self._ms_to_x(round(frame * 1000 / self.fps))
+                p.drawLine(QPointF(xx, 19), QPointF(xx, self._ruler_h()))
         for t in range(first_tick, min(self.duration_ms, vis_end_ms) + step_ms, step_ms):
             x = self._ms_to_x(t)
             p.setPen(tick_col)
-            for i in range(5):
+            for i in range(1 if show_frames else 5):
                 xx = x + (step_ms * self.px_per_sec / 5000) * i
                 p.drawLine(QPointF(xx, 15 if i == 0 else 20), QPointF(xx, self._ruler_h()))
             p.setPen(tick_txt)
@@ -480,6 +502,16 @@ class TimelineCanvas(QWidget):
                 clipped = p.fontMetrics().elidedText(txt, Qt.TextElideMode.ElideRight, max(0, int(visible.width())))
                 p.drawText(visible, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, clipped)
 
+        if self._drag_mode.startswith("cue_") and 0 <= self._drag_cue_idx < len(self.cues):
+            cue = self.cues[self._drag_cue_idx]
+            text = f"{cue.start_ms / 1000:.3f} → {cue.end_ms / 1000:.3f} 秒"
+            width = p.fontMetrics().horizontalAdvance(text) + 16
+            x = max(0, min(w - width, self._ms_to_x(cue.start_ms)))
+            bubble = QRectF(x, sr.top() - 26, width, 24)
+            p.fillRect(bubble, QColor(pal.surface))
+            p.setPen(QColor(pal.accent))
+            p.drawText(bubble, Qt.AlignmentFlag.AlignCenter, text)
+
         # Playhead with draggable NLE cap
         px = self._ms_to_x(self.playhead_ms)
         if -8 <= px <= w + 8:
@@ -501,7 +533,7 @@ class TimelineCanvas(QWidget):
         p.end()
 
     def wheelEvent(self, event: QWheelEvent) -> None:
-        if self.duration_ms <= 0:
+        if self.duration_ms <= 0 or self._drag_mode:
             return
         # On Windows drivers, Alt+Wheel often populates angleDelta().x() instead of y()
         delta = event.angleDelta().y() or event.angleDelta().x()
@@ -516,6 +548,18 @@ class TimelineCanvas(QWidget):
             self.view_start_ms = max(0, min(max(0, self.duration_ms - vis), self.view_start_ms + shift))
             self.viewChanged.emit()
         self.update()
+
+    def _cue_hit(self, x: float) -> tuple[int, str]:
+        for idx, cue in enumerate(self.cues):
+            left, right = self._ms_to_x(cue.start_ms), self._ms_to_x(cue.end_ms)
+            if left - 0.5 <= x <= right + 0.5:
+                handle = min(7.0, max(0.0, (right - left - 10.0) / 2))
+                if handle and x - left <= handle:
+                    return idx, "cue_left"
+                if handle and right - x <= handle:
+                    return idx, "cue_right"
+                return idx, "cue_move"
+        return -1, ""
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if self.duration_ms <= 0:
@@ -569,26 +613,38 @@ class TimelineCanvas(QWidget):
             return
 
         if sr.contains(pos) and event.button() == Qt.MouseButton.LeftButton:
-            for idx, cue in enumerate(self.cues):
-                x1 = self._ms_to_x(cue.start_ms)
-                x2 = self._ms_to_x(cue.end_ms)
-                if x1 - 1 <= pos.x() <= x2 + 1:
-                    self.selected_cue_idx = idx
-                    self.cueSelected.emit(idx)
-                    handle = min(7.0, max(0.0, (x2 - x1 - 10.0) / 2))
-                    if handle and abs(pos.x() - x1) <= handle:
-                        self._drag_mode = "cue_left"
-                        self._drag_cue_idx = idx
-                        self._drag_before_cues = deepcopy(self.cues)
-                    elif handle and abs(pos.x() - x2) <= handle:
-                        self._drag_mode = "cue_right"
-                        self._drag_cue_idx = idx
-                        self._drag_before_cues = deepcopy(self.cues)
-                    else:
-                        self.playhead_ms = cue.start_ms
-                        self.playheadSeeked.emit(cue.start_ms)
-                    self.update()
-                    return
+            idx, mode = self._cue_hit(pos.x())
+            if idx >= 0:
+                self._press_x = pos.x()
+                self._drag_mode = mode
+                self._drag_cue_idx = self.selected_cue_idx = idx
+                self._drag_before_cues = deepcopy(self.cues)
+                self.cueSelected.emit(idx)
+                if mode == "cue_move":
+                    self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                self.update()
+
+    def _drag_cue(self, x: float) -> None:
+        idx = self._drag_cue_idx
+        cue, original = self.cues[idx], self._drag_before_cues[idx]
+        low = self.cues[idx - 1].end_ms + 1 if idx else 0
+        high = self.cues[idx + 1].start_ms - 1 if idx + 1 < len(self.cues) else self.duration_ms
+        dx = x - self._press_x
+        delta = round(dx * 1000 / self.px_per_sec)
+        if self._drag_mode == "cue_move":
+            if high - low < original.end_ms - original.start_ms:
+                return
+            delta = 0 if abs(dx) < 3 else max(low - original.start_ms, min(high - original.end_ms, delta))
+            cue.start_ms, cue.end_ms = original.start_ms + delta, original.end_ms + delta
+            for timing, old in zip(cue.char_timings, original.char_timings):
+                timing.start_ms = max(0, old.start_ms + delta)
+                timing.end_ms = max(0, old.end_ms + delta)
+        elif self._drag_mode == "cue_left" and low <= cue.end_ms - 80:
+            cue.start_ms = max(low, min(cue.end_ms - 80, original.start_ms + delta))
+        elif self._drag_mode == "cue_right" and high >= cue.start_ms + 80:
+            cue.end_ms = min(high, max(cue.start_ms + 80, original.end_ms + delta))
+        self._starts[idx] = cue.start_ms
+        self.update()
 
     def _add_gain(self, pos: QPointF):
         if not self.wf_times_ms:
@@ -632,16 +688,8 @@ class TimelineCanvas(QWidget):
             self.manual_points[self._drag_pt_idx].gain_db = self._y_to_gain_db(pos.y(), wr)
             self.update()
             return
-        if self._drag_mode in {"cue_left", "cue_right"} and 0 <= self._drag_cue_idx < len(self.cues):
-            ms = self._x_to_ms(pos.x())
-            cue = self.cues[self._drag_cue_idx]
-            if self._drag_mode == "cue_left":
-                min_s = self.cues[self._drag_cue_idx - 1].end_ms + 10 if self._drag_cue_idx > 0 else 0
-                cue.start_ms = max(min_s, min(cue.end_ms - 80, ms))
-            else:
-                max_e = self.cues[self._drag_cue_idx + 1].start_ms - 10 if self._drag_cue_idx + 1 < len(self.cues) else self.duration_ms
-                cue.end_ms = min(max_e, max(cue.start_ms + 80, ms))
-            self.update()
+        if self._drag_mode.startswith("cue_"):
+            self._drag_cue(pos.x())
             return
 
         if marker := self._marker_at(pos):
@@ -652,8 +700,12 @@ class TimelineCanvas(QWidget):
                 self.setToolTip(f"待确认　{marker.get('line_text', '')}　·　点击对照")
             return
         if sr.contains(pos):
-            idx = self.cue_at(self._x_to_ms(pos.x()))
-            self.setToolTip(self.cues[idx].effective_text if idx >= 0 else "")
+            idx, mode = self._cue_hit(pos.x())
+            if idx >= 0:
+                self.setToolTip(f"{self.cues[idx].effective_text}\n单击定位到鼠标处，按 Ctrl+B 分割\n拖动中间平移整句，拖动两端调整起止时间")
+                self.setCursor(Qt.CursorShape.OpenHandCursor if mode == "cue_move" else Qt.CursorShape.SizeHorCursor)
+                return
+            self.setToolTip("")
         elif self.edit_gain:
             self.setToolTip("点击添加音量点，拖动调整，右键删除")
         else:
@@ -664,13 +716,6 @@ class TimelineCanvas(QWidget):
             self.setCursor(Qt.CursorShape.SizeHorCursor)
             return
 
-        if sr.contains(pos):
-            for cue in self.cues:
-                x1 = self._ms_to_x(cue.start_ms)
-                x2 = self._ms_to_x(cue.end_ms)
-                if abs(pos.x() - x1) <= 7 or abs(pos.x() - x2) <= 7:
-                    self.setCursor(Qt.CursorShape.SizeHorCursor)
-                    return
         self.setCursor(Qt.CursorShape.CrossCursor if self.edit_gain and wr.contains(pos)
                        else Qt.CursorShape.ArrowCursor)
 
@@ -678,15 +723,29 @@ class TimelineCanvas(QWidget):
         if self._drag_mode == "playhead":
             self.playheadScrubEnded.emit()
             self.playheadSeeked.emit(self.playhead_ms)
-        elif self._drag_mode in {"cue_left", "cue_right"} and self.cues != self._drag_before_cues:
-            self._starts = [cue.start_ms for cue in self.cues]
-            self.cuesEdited.emit("调整字幕时间轴", self._drag_before_cues, deepcopy(self.cues))
+        elif self._drag_mode.startswith("cue_"):
+            self._drag_cue(event.position().x())
+            moving = self._drag_mode == "cue_move"
+            idx = self._drag_cue_idx
+            changed = self.cues != self._drag_before_cues
+            if changed:
+                self.cuesEdited.emit("平移字幕" if moving else "调整字幕时间轴",
+                                     self._drag_before_cues, deepcopy(self.cues))
+            if moving and idx < len(self.cues):
+                self.setCursor(Qt.CursorShape.OpenHandCursor)
+                cue = self.cues[idx]
+                if changed:
+                    self.set_playhead(cue.start_ms)
+                elif abs(self._press_x - self._ms_to_x(self.playhead_ms)) > 0.5 or self.cue_at(self.playhead_ms) != idx:
+                    self.set_playhead(max(cue.start_ms, min(cue.end_ms - 1, self._x_to_ms(self._press_x))))
+                self.playheadSeeked.emit(self.playhead_ms)
         elif self._drag_mode == "gain_pt" and self.manual_points != self._drag_before_pts:
             self.manual_points.sort(key=lambda p: p.time_ms)
             self.manualPointsEdited.emit("调整局部音量点", self._drag_before_pts, deepcopy(self.manual_points))
         self._drag_mode = ""
         self._drag_cue_idx = -1
         self._drag_pt_idx = -1
+        self.update()
 
 
 class WaveformTimelineWidget(QFrame):
@@ -700,7 +759,8 @@ class WaveformTimelineWidget(QFrame):
         bar.setContentsMargins(14, 5, 12, 5)
         bar.setSpacing(4)
         self.canvas = TimelineCanvas()
-        bar.addWidget(label("时间轴", "SectionTitle"))
+        self.title = label("时间轴", "SectionTitle")
+        bar.addWidget(self.title)
         bar.addSpacing(8)
         self.layers = {}
         for key, text in (("original", "原声"), ("processed", "均衡"), ("gain", "增益")):
@@ -717,11 +777,29 @@ class WaveformTimelineWidget(QFrame):
         bar.addWidget(self.waiting)
         bar.addWidget(self.extra)
         bar.addStretch()
-        self.btn_gain = button("编辑增益", "edit", "启用后单击添加音量点，拖动调整，右键删除", size=15)
-        self.btn_gain.setCheckable(True)
-        self.btn_gain.toggled.connect(self._set_gain_tool)
+        self.btn_split = button("分割字幕", "split", "在红线处切开字幕，英文保留完整单词  Ctrl+B", size=16)
+        self.btn_split.setShortcut("Ctrl+B")
+        self.btn_merge = menu_button("合并字幕", "merge", "与上一条或下一条合并")
+        self.merge_menu = QMenu(self.btn_merge)
+        self.merge_prev = self.merge_menu.addAction("与上一条合并")
+        self.merge_next = self.merge_menu.addAction("与下一条合并")
+        self.btn_merge.setMenu(self.merge_menu)
+        self.btn_merge.setToolTip("先单击字幕块，再选择与上一条或下一条合并")
+        self.merge_menu.aboutToShow.connect(self._update_merge_menu)
+        bar.addWidget(self.btn_split)
+        bar.addWidget(self.btn_merge)
+        bar.addWidget(rule(True))
+        self.btn_gain = button("本句音量", "sound", "先点一条字幕，再调整这句的音量", size=16)
+        self.advanced = menu_button("", "more", "高级音量工具")
+        menu = QMenu(self.advanced)
+        self.range_action = menu.addAction("按字词或时间调整音量…")
+        self.point_action = menu.addAction("在波形上添加音量点")
+        self.point_action.setCheckable(True)
+        self.point_action.toggled.connect(self._set_gain_tool)
+        self.advanced.setMenu(menu)
         self.btn_clear_pts = button("", "delete", "清空本集的手动增益节点，可撤销", size=16)
         bar.addWidget(self.btn_gain)
+        bar.addWidget(self.advanced)
         bar.addWidget(self.btn_clear_pts)
         bar.addWidget(rule(True))
         self.btn_zoom_out = button("", "remove", "缩小时间轴  Alt + 滚轮向下", size=16)
@@ -771,8 +849,19 @@ class WaveformTimelineWidget(QFrame):
         setattr(self.canvas, "show_" + name, on)
         self.canvas.update()
 
+    def _update_merge_menu(self):
+        idx = self.canvas.selected_cue_idx
+        for action, target, name in ((self.merge_prev, idx - 1, "上一条"), (self.merge_next, idx + 1, "下一条")):
+            valid = 0 <= idx < len(self.canvas.cues) and 0 <= target < len(self.canvas.cues)
+            action.setEnabled(valid)
+            sample = self.canvas.cues[target].effective_text.replace("\n", " ") if valid else ""
+            action.setText(f"与{name}合并    {sample[:30].replace('&', '&&')}")
+
     def _set_gain_tool(self, enabled: bool):
         self.canvas.edit_gain = enabled
+        self.btn_gain.setText("结束打点" if enabled else "本句音量")
+        self.btn_gain.setToolTip("单击波形添加音量点，拖动调整，右键删除。点击结束打点。" if enabled
+                                 else "先点一条字幕，再调整这句的音量")
 
     def _markers(self):
         total = len(self.canvas.review_markers)
@@ -791,9 +880,14 @@ class WaveformTimelineWidget(QFrame):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self.zoom_slider.setVisible(self.width() >= 835)
-        self.btn_gain.setText("编辑增益" if self.width() >= 780 else "")
-        self.btn_gain.setMaximumWidth(114 if self.width() >= 780 else 30)
+        self.zoom_slider.setVisible(self.width() >= 1010)
+        self.title.setVisible(self.width() >= 900)
+        for layer in self.layers.values():
+            layer.setVisible(self.width() >= 800)
+        compact = self.width() < 720
+        self.btn_split.setText("分割" if compact else "分割字幕")
+        self.btn_split.setShortcut("Ctrl+B")
+        self.btn_merge.setText("合并" if compact else "合并字幕")
 
     def _zoom(self, factor: float) -> None:
         self.canvas.zoom(factor)
@@ -803,7 +897,7 @@ class WaveformTimelineWidget(QFrame):
 
     def _set_zoom(self, value: int):
         minimum = self._scale_min()
-        scale = minimum * (600.0 / minimum) ** (value / 100)
+        scale = minimum * (_MAX_ZOOM / minimum) ** (value / 100)
         self._zoom(scale / self.canvas.px_per_sec)
 
     def _on_scroll(self, val: int) -> None:
@@ -828,12 +922,15 @@ class WaveformTimelineWidget(QFrame):
         self.hscroll.blockSignals(False)
         has_audio = bool(self.canvas.wf_times_ms)
         self.btn_gain.setEnabled(has_audio)
+        self.advanced.setEnabled(has_audio)
+        self.btn_split.setEnabled(bool(self.canvas.cues))
+        self.btn_merge.setEnabled(len(self.canvas.cues) > 1)
         if not has_audio:
-            self.btn_gain.setChecked(False)
+            self.point_action.setChecked(False)
         self.btn_clear_pts.setVisible(bool(self.canvas.manual_points))
         with QSignalBlocker(self.zoom_slider):
             minimum = self._scale_min()
-            self.zoom_slider.setValue(round(100 * log10(self.canvas.px_per_sec / minimum) / log10(600 / minimum)))
+            self.zoom_slider.setValue(round(100 * log10(self.canvas.px_per_sec / minimum) / log10(_MAX_ZOOM / minimum)))
         self.hscroll.setEnabled(bool(max_start))
         for button_item in (self.btn_fit, self.btn_zoom_in, self.btn_zoom_out, self.zoom_slider):
             button_item.setEnabled(bool(self.canvas.duration_ms))

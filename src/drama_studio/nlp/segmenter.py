@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import dataclass, replace
+import re
 from difflib import SequenceMatcher
 import math
 from typing import Literal
@@ -18,6 +20,8 @@ from drama_studio.nlp.punctuation import (
     detect_text_language,
     extract_canonical_spoken_sequence,
     is_protected_punct,
+    sentence_ends,
+    single_ending_display,
     normalize_ellipsis_and_dashes,
     strip_display_punctuation,
 )
@@ -413,7 +417,7 @@ def build_unit_tokens(
         cur_hint = resolved_hints[idx]
 
         # Contiguous ASCII word/number characters without separating punctuation/spaces
-        has_separator_punct = any(p in (STRONG_PUNCT | SECONDARY_PUNCT | DECORATIVE_PUNCT) for p in tp.strip())
+        has_separator_punct = any(p in (STRONG_PUNCT | SECONDARY_PUNCT | DECORATIVE_PUNCT | {".", "…"}) for p in tp.strip())
         if _is_word_char(ch) and not has_separator_punct and " " not in tp:
             j = idx + 1
             text_buf = [ch]
@@ -437,7 +441,7 @@ def build_unit_tokens(
                     last_hint = resolved_hints[j]
                     last_wid, last_pos, last_wend = units_per_char[j]
                     j += 1
-                    if " " in ntp or any(p in (STRONG_PUNCT | SECONDARY_PUNCT | DECORATIVE_PUNCT) for p in ntp.strip()):
+                    if " " in ntp or any(p in (STRONG_PUNCT | SECONDARY_PUNCT | DECORATIVE_PUNCT | {".", "…"}) for p in ntp.strip()):
                         break
                 else:
                     break
@@ -768,6 +772,15 @@ def segment_tokens_dp(
     width_mode: Literal["visual", "strict"] = "strict" if lang == "en" else template.width_mode
     remove_punct = template.remove_punctuation
 
+    # Token punctuation has already been separated from lexical dots.
+    hard_stops = set()
+    if template.single_sentence:
+        for k, tok in enumerate(tokens[:-1]):
+            if tok.trailing_punct.strip():
+                pair = tok.raw_with_punct.rstrip() + " " + tokens[k + 1].raw_with_punct
+                if any(end <= len(tok.raw_with_punct.rstrip()) for end in sentence_ends(pair)):
+                    hard_stops.add(k + 1)
+
     dp = [float("inf")] * (n + 1)
     prev = [-1] * (n + 1)
     chosen_text: dict[tuple[int, int], tuple[str, bool]] = {}
@@ -779,9 +792,13 @@ def segment_tokens_dp(
 
         split_cost = compute_boundary_cost(tokens, i, language=lang) if i > 0 else 0.0
 
+        # A comma is a useful wrap point, but by itself shouldn't create a new cue.
+        if i and template.single_sentence and tokens[i - 1].trailing_punct.strip() in {",", "，"}:
+            split_cost += 215.0
+
         found_valid_from_i = False
         for j in range(i + 1, n + 1):
-            if tokens[j - 1].turn_id != tokens[i].turn_id:
+            if (j > i + 1 and j - 1 in hard_stops) or tokens[j - 1].turn_id != tokens[i].turn_id:
                 break
             flat_w = _slice_width(tokens, i, j, width_mode=width_mode, remove_punctuation=remove_punct)
 
@@ -883,6 +900,8 @@ def segment_tokens_dp(
             (p, cur),
             (_render_slice_text(tokens, p, cur, remove_punctuation=remove_punct), False),
         )
+        if template.single_sentence:
+            txt = single_ending_display(txt)
         segments.append((p, cur, txt, fits))
         cur = p
     segments.reverse()
@@ -925,6 +944,90 @@ def format_single_cue_without_split(
         min_words_line2=template.min_words_line2,
         balance_two_lines=template.balance_two_lines,
     )
+
+
+def split_cue(cue: SubtitleCue, template: SubtitleTemplate, at_ms: int | None = None,
+              *, first_sentence: bool = False) -> tuple[SubtitleCue, SubtitleCue]:
+    """Split on a word boundary while keeping the requested timeline cut exact."""
+    english = template.language == "en"
+    text = cue.effective_text.strip()
+    if cue.duration_ms < 161:
+        raise ValueError("区间太短，两侧各需至少 80 毫秒。")
+    if at_ms is not None and not cue.start_ms + 81 <= at_ms <= cue.end_ms - 80:
+        raise ValueError("请把红线移到字幕内部，两侧各留至少 80 毫秒。")
+    ends = set(sentence_ends(text))
+    if english:
+        positions = {m.start() for m in re.finditer(r"\s+", text)} | ends
+    else:
+        positions = {i for i in range(1, len(text)) if text[i].isalnum()} | ends
+    stamps = cue.char_timings
+
+    def letters(s):
+        return "".join(ch for ch in s.casefold() if ch.isalnum())
+
+    spoken = letters(text)
+    counts = {}
+    count = 0
+    for i, stamp in enumerate(stamps, 1):
+        count += len(letters(stamp.char))
+        counts[count] = i
+    if letters("".join(t.char for t in stamps)) != spoken:
+        counts.clear()
+    candidates = []
+    for pos in sorted(positions):
+        left, right = text[:pos].rstrip(), text[pos:].lstrip()
+        n = len(letters(left))
+        if not 0 < n < len(spoken) or (first_sentence and pos not in ends):
+            continue
+        cut = counts.get(n, 0)
+        time = cue.start_ms + round(cue.duration_ms * n / len(spoken))
+        if 0 < cut < len(stamps):
+            acoustic = (stamps[cut - 1].end_ms + stamps[cut].start_ms) // 2
+            if cue.start_ms < acoustic < cue.end_ms:
+                time = acoustic
+        if at_ms is not None:
+            score = (abs(time - at_ms), pos not in ends)
+        elif first_sentence:
+            score = (pos, 0)
+        else:
+            score = (0 if pos in ends else 1 if text[pos:pos+1] == "\n" else 2, abs(2 * n - len(spoken)))
+        candidates.append((score, left, right, time, cut))
+    if not candidates:
+        raise ValueError("没有可分割的位置，单个英文单词会保留完整。" if english else "字幕字数太少，无法分割。")
+    _, left, right, time, cut = min(candidates, key=lambda item: item[0])
+    boundary = at_ms if at_ms is not None else max(cue.start_ms + 81, min(cue.end_ms - 80, time))
+    parts = []
+    for i, (value, start, end, times) in enumerate((
+        (left, cue.start_ms, boundary - 1, stamps[:cut]),
+        (right, boundary, cue.end_ms, stamps[cut:] if cut else []),
+    )):
+        parts.append(replace(deepcopy(cue), index=cue.index + i, raw_text=value, display_text=value,
+                             start_ms=start, end_ms=end, char_timings=deepcopy(times), anomaly_flags=[]))
+    return parts[0], parts[1]
+
+
+def enforce_sentence_breaks(cues: list[SubtitleCue], template: SubtitleTemplate) -> list[SubtitleCue]:
+    """Cover unsplit imports and relayout without word timings, respecting locked cues."""
+    if not template.single_sentence:
+        return cues
+    output = []
+    for cue in cues:
+        while not cue.locked:
+            text = cue.effective_text
+            ends = sentence_ends(text)
+            if not ends or not any(ch.isalnum() for ch in text[ends[0]:]):
+                break
+            try:
+                left, cue = split_cue(cue, template, first_sentence=True)
+            except ValueError:
+                break  # QC will flag an interval too short to divide safely.
+            output.append(left)
+        output.append(cue)
+    for i, cue in enumerate(output, 1):
+        if not cue.locked and len(sentence_ends(cue.effective_text)) <= 1:
+            cue.display_text = single_ending_display(cue.effective_text)
+        cue.index = i
+    return output
 
 
 def verify_text_integrity(original_cues: list[SubtitleCue], processed_cues: list[SubtitleCue]) -> tuple[bool, str]:

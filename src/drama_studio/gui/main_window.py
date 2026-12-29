@@ -46,6 +46,7 @@ from PySide6.QtWidgets import (
     QStackedWidget,
     QSizePolicy,
     QSplitter,
+    QSystemTrayIcon,
     QTabWidget,
     QTextEdit,
     QWidget,
@@ -113,6 +114,7 @@ from drama_studio.models import (
     AudioLevelingConfig,
     EpisodeTask,
     ManualGainPoint,
+    GainRange,
     MediaInfo,
     Orientation,
     PipelineResult,
@@ -127,6 +129,8 @@ class MainWindow(QMainWindow):
 
     _xiaoluHandoffReceived = Signal(object)
     _xiaoluOutputNotifyDone = Signal(object, bool, str)
+    _activateRequested = Signal()
+    shutdownFinished = Signal()
 
     def __init__(self, store: ConfigStore | None = None, *, enable_bridge: bool | None = None) -> None:
         super().__init__()
@@ -153,6 +157,9 @@ class MainWindow(QMainWindow):
         self._relevel_worker: AudioRelevelWorker | None = None
         self._relayout_worker: RelayoutWorker | None = None
         self._relevel_source: PipelineResult | None = None
+        self._sentence_preview: tuple[int, int] | None = None
+        self._mix_timer = QTimer(self, singleShot=True, interval=150)
+        self._mix_timer.timeout.connect(self._render_sentence_volume)
         self._relayout_source: PipelineResult | None = None
         self._audio_16k_cache: dict[str, object] = {}
         self._last_scrub_cue_idx: int = -1
@@ -172,6 +179,8 @@ class MainWindow(QMainWindow):
         self._pending_resolve_sync: tuple[str, str, str] | None = None
         self._batch: BatchRun | None = None
         self._closing = False
+        self._tray: QSystemTrayIcon | None = None
+        self._tray_hint_shown = False
         self._batch_summary = ""
         self._run_project_id = ""
         self._run_resolve_id = ""
@@ -190,10 +199,16 @@ class MainWindow(QMainWindow):
 
         self._xiaoluHandoffReceived.connect(self._on_xiaolu_handoff, Qt.ConnectionType.QueuedConnection)
         self._xiaoluOutputNotifyDone.connect(self._on_xiaolu_output_notify_done, Qt.ConnectionType.QueuedConnection)
+        self._activateRequested.connect(self.show_main_window, Qt.ConnectionType.QueuedConnection)
+        from drama_studio.bridge.studio_control import StudioControl
+        self.control = StudioControl(self)
         self._xiaolu_server: XingJiangBridgeServer | None = None
         if use_bridge:
             self._xiaolu_server = XingJiangBridgeServer(
                 on_handoff=lambda payload: self._xiaoluHandoffReceived.emit(payload),
+                on_activate=self._activateRequested.emit,
+                control=self.control.request,
+                profile_dir=self.store.base_dir,
                 get_status=lambda: {
                     "activeProject": self.store.get_active_project().project_name,
                     "taskCount": len(self.tasks),
@@ -232,11 +247,23 @@ class MainWindow(QMainWindow):
         self._load_active_project_to_ui()
         self._connect_signals()
         self._refresh_engine_settings_summary()
+        if self._xiaolu_server:
+            self._enable_ai_control(self.act_ai.isChecked())
         self.apply_theme(self.store.preferences.get("theme_mode", "light"), save=False)
 
         app = QApplication.instance()
         if app is not None:
             app.installEventFilter(self)
+
+    def _enable_ai_control(self, enabled):
+        if self._xiaolu_server:
+            try:
+                self._xiaolu_server.enable_control(enabled)
+                if self.store.preferences.get("local_ai_control", True) != enabled:
+                    self.store.preferences["local_ai_control"] = enabled
+                    self.store.save_prefs()
+            except OSError as exc:
+                self._storage_error(f"本机 AI 接口设置未保存 · {exc}")
 
     def _build_header_bar(self) -> QFrame:
         header = QFrame()
@@ -312,9 +339,15 @@ class MainWindow(QMainWindow):
             item.setCheckable(True)
             item.triggered.connect(lambda _on, key=mode: self.apply_theme(key))
             self._theme_actions[mode] = item
+        self.act_ai = settings.addAction("允许本机 AI 读取和控制星酱")
+        self.act_ai.setCheckable(True)
+        self.act_ai.setChecked(self.store.preferences.get("local_ai_control", True))
+        self.act_ai.toggled.connect(self._enable_ai_control)
         self.act_reset_layout = settings.addAction("恢复默认布局", self._reset_studio_layout)
         settings.addSeparator()
         settings.addAction("检查软件更新", lambda: self.release_checker.check(True))
+        settings.addSeparator()
+        self.act_exit = settings.addAction(f"退出{__brand_name__}", self._request_exit)
         self.btn_settings.setMenu(settings)
 
         bar.addWidget(self.btn_jobs)
@@ -389,6 +422,7 @@ class MainWindow(QMainWindow):
         self.anomaly_log_panel.setParent(self)
         self.anomaly_log_panel.hide()
         self.anomaly_log_panel.recheckRequested.connect(self._recheck_current)
+        self.anomaly_log_panel.modifiedChanged.connect(self._save_modified_issues)
         self.anomaly_log_panel.btn_open_logs.clicked.connect(self._open_run_log)
         tabs = QTabWidget()
         tabs.setObjectName("ReviewTabs")
@@ -594,6 +628,12 @@ class MainWindow(QMainWindow):
         self.audio_panel.playheadUpdated.connect(self._on_playhead_moved)
         self.audio_panel.playheadScrubbed.connect(self._on_playhead_moved)
 
+        timeline = self.waveform_widget
+        timeline.btn_split.clicked.connect(self._split_at_playhead)
+        timeline.merge_prev.triggered.connect(lambda: self._merge_neighbor(-1))
+        timeline.merge_next.triggered.connect(lambda: self._merge_neighbor(1))
+        timeline.btn_gain.clicked.connect(self._adjust_sentence_volume)
+        timeline.range_action.triggered.connect(self._edit_gain_ranges)
         self.waveform_widget.canvas.markerActivated.connect(self._open_review_marker)
         self.waveform_widget.canvas.playheadSeeked.connect(self._on_canvas_playhead_seeked)
         self.waveform_widget.canvas.playheadScrubbed.connect(self._on_canvas_playhead_scrubbed)
@@ -901,6 +941,7 @@ class MainWindow(QMainWindow):
             if prior:
                 self._audio_16k_cache.pop(prior.extracted_wav_path, None)
             reset_task(task, message)
+            task.modified_issues.clear()
             task.source_stamp = source_stamp(task)
         self.undo_stack.clear()
         self._batch_summary = ""
@@ -1050,14 +1091,31 @@ class MainWindow(QMainWindow):
         if duration and self.current_task_id and self.current_task_id not in self.results:
             self.waveform_widget.canvas.update_duration(duration)
 
+    def _set_frame_rate(self, info) -> None:
+        rate = Fraction(0)
+        if info:
+            try:
+                rate = Fraction(info.fps_str or "0")
+            except (ValueError, ZeroDivisionError):
+                pass
+            if rate <= 0 and info.fps > 0:
+                rate = Fraction(str(info.fps))
+        self.subtitle_editor.frame_rate = rate if rate > 0 else Fraction(25)
+        self.waveform_widget.canvas.fps = float(self.subtitle_editor.frame_rate)
+
     def _sync_clip(self, task: EpisodeTask | None) -> None:
         info = task.media_info if task else None
         duration = info.duration_ms if info else 0
+        result = self.results.get(task.task_id) if task else None
+        self._set_frame_rate(result.media_info if result else info)
         self.waveform_widget.canvas.set_episode(task.task_id if task else "")
         self.monitor.set_clip(task.video_path if task else "", duration, task.selected_audio_index if task else 0)
         self.audio_panel.set_video_duration(duration)
 
     def _on_episode_selected(self, task_id: str) -> None:
+        if self.current_task_id != task_id:
+            self._sentence_preview = None
+            self._mix_timer.stop()
         self.current_task_id = task_id
         task = next((t for t in self.tasks if t.task_id == task_id), None)
         if task is None:
@@ -1096,6 +1154,8 @@ class MainWindow(QMainWindow):
         res = self.results.get(task_id)
         if res is not None:
             self._display_pipeline_result(res)
+            if task.sentence_mix_pending and not self._batch:
+                self._mix_timer.start()
             self.template_panel.set_video_fps(res.media_info.fps if res.media_info else 25.0)
         else:
             self._clear_episode_view(task.media_info)
@@ -1304,6 +1364,7 @@ class MainWindow(QMainWindow):
         self._save_queue()
 
     def _on_template_changed(self, tpl: SubtitleTemplate) -> None:
+        self.subtitle_editor.set_template(tpl)
         if not self.template_panel.chk_unified_batch.isChecked() and self.current_task_id:
             task = next((t for t in self.tasks if t.task_id == self.current_task_id), None)
             if task:
@@ -1325,6 +1386,7 @@ class MainWindow(QMainWindow):
         stage_action: str = "full",
         force_recompute: bool = False,
         task_ids=None,
+        local_ai: bool = False,
     ) -> None:
         if self._master_future is not None and self._master_project == self.store.active_project_id:
             self._after_master = (self.store.active_project_id, batch, stage_action, force_recompute, task_ids)
@@ -1398,6 +1460,7 @@ class MainWindow(QMainWindow):
         self._run_project_id = proj.project_id
         self._run_resolve_id = proj.resolve_project_id
         self._run_completed_task_ids.clear()
+        self._local_ai_batch = local_ai
         self._last_prog_ui_ts = 0.0
         self._last_prog_pct = -1
         self._save_prefs_timer.stop()
@@ -1410,10 +1473,13 @@ class MainWindow(QMainWindow):
         work_root = Path(self.store.preferences.get("work_cache_dir") or default_work_cache_dir(self.store.base_dir))
         cache_max_mb = int(self.store.preferences.get("cache_max_size_mb", 4096))
 
+        export_cfg = deepcopy(proj.export_config)
+        if local_ai:
+            export_cfg.overwrite_policy = "auto_rename"
         self._proc_worker = ProcessingWorker(
             jobs=jobs,
             alignment_cfg=proj.alignment_config,
-            export_cfg=proj.export_config,
+            export_cfg=export_cfg,
             resolve_project_id=proj.resolve_project_id,
             cache_dir=cache_dir,
             work_root=work_root,
@@ -1441,7 +1507,7 @@ class MainWindow(QMainWindow):
             self.btn_engine_settings, self.combo_language, self.combo_asr_model, self.combo_export_scope,
             self.edit_out_dir, self.btn_browse_out, self.btn_models,
             self.subtitle_editor, self.waveform_widget, self.script_review,
-            self.anomaly_log_panel.btn_recheck,
+            self.anomaly_log_panel.anom_page,
         ):
             widget.setEnabled(not busy)
         self.btn_cancel.setEnabled(busy)
@@ -1526,6 +1592,8 @@ class MainWindow(QMainWindow):
             return
         if not result.exported_files and not result.delivery_qc:
             result.delivery_qc = {"status": "preview", "issues": []}
+        if result.processed_wav_path and result.delivery_qc.get("status") != "preview":
+            task.sentence_mix_pending = False
         self._on_task_completed(task_id, result)
         if result.exported_files and result.delivery_qc.get("status") not in {"blocked", "pending", "awaiting_confirmation"}:
             self._run_completed_task_ids.append(task_id)
@@ -1534,6 +1602,7 @@ class MainWindow(QMainWindow):
         task = next((t for t in self.tasks if t.task_id == task_id), None)
         if task:
             apply_result(task, result)
+            task.modified_issues.clear()
             task.source_stamp = result.input_stamp or source_stamp(task)
             self.run_log.record(
                 f"[{self._session_project}][{task.episode_label}] {result.task_mode_used} "
@@ -1600,7 +1669,7 @@ class MainWindow(QMainWindow):
         if not cancelled:
             self.progress_bar.setValue(100)
             proj = self.store.get_active_project()
-            if (not self._closing and self._run_completed_task_ids and
+            if (not self._closing and not getattr(self, "_local_ai_batch", False) and self._run_completed_task_ids and
                     (proj.project_id, proj.resolve_project_id) == (self._run_project_id, self._run_resolve_id)):
                 self._maybe_push_outputs_to_xiaolu(list(self._run_completed_task_ids))
         if not self._closing:
@@ -1707,6 +1776,12 @@ class MainWindow(QMainWindow):
         self.delivery.summary.setToolTip(detail)
         set_role(self.delivery.summary, "WarningBanner" if role in {"WarningChip", "AlertChip"} else "SoftBanner")
 
+    def _save_modified_issues(self, keys: list[str]) -> None:
+        task = next((t for t in self.tasks if t.task_id == self.current_task_id), None)
+        if task:
+            task.modified_issues = keys
+            self._save_queue()
+
     def _display_pipeline_result(self, res: PipelineResult) -> None:
         self.import_panel.show_media_info(res.media_info, res.audio_report.risk_messages)
         current_task = next((t for t in self.tasks if t.task_id == self.current_task_id), None)
@@ -1743,11 +1818,11 @@ class MainWindow(QMainWindow):
                 self._suppress_project_template_save = False
             cur_tpl = target_tpl
 
-        if res.media_info.fps > 0:
-            self.subtitle_editor.frame_rate = Fraction(res.media_info.fps_str or str(res.media_info.fps))
         self.subtitle_editor.set_data(res.processed_cues, cur_tpl)
         self.center_bottom_tabs.setTabText(0, f"字幕  {len(res.processed_cues)}")
-        self.anomaly_log_panel.set_anomalies(workbench_issues(res), context=self.current_task_id)
+        self.anomaly_log_panel.set_anomalies(
+            workbench_issues(res), context=self.current_task_id, modified=task.modified_issues if task else [],
+        )
         if res.processed_cues:
             sample = " ".join(c.raw_text for c in res.processed_cues[:3]).strip()
             self.template_panel.set_preview_sample_text(sample)
@@ -1910,13 +1985,18 @@ class MainWindow(QMainWindow):
                     self._show_script_review(report, activate=False)
                 self.subtitle_editor.set_data(cleaned, tpl)
                 self.center_bottom_tabs.setTabText(0, f"字幕  {len(cleaned)}")
-                self.waveform_widget.canvas.set_cues(cleaned)
+                canvas = self.waveform_widget.canvas
+                canvas.set_cues(cleaned)
+                self._last_scrub_cue_idx = canvas.restore_selection()
+                self.subtitle_editor.select_cue_index(canvas.selected_cue_idx, follow=True)
+                self.waveform_widget.sync_scrollbar()
                 self.monitor.set_cues(cleaned)
                 self.waveform_widget.canvas.anomalies = res.anomalies
                 self.waveform_widget.canvas.update()
                 self.anomaly_log_panel.set_anomalies(workbench_issues(res), context=self.current_task_id)
 
         cmd = ReplaceCuesCommand(description, before, after, _apply)
+        cmd.task_id = tid
         self.undo_stack.push(cmd)
 
     def _on_manual_points_edited(
@@ -1962,6 +2042,7 @@ class MainWindow(QMainWindow):
     def _on_edit_worker_failed(self, task_id: str, error: str) -> None:
         if self.sender() is self._relevel_worker:
             self._relevel_source = None
+            self._sentence_preview = None
             action = "音量重算"
         else:
             self._relayout_source = None
@@ -2077,8 +2158,14 @@ class MainWindow(QMainWindow):
                 worker.discard_mix()
             except OSError as exc:
                 self.run_log.record(f"[{task_id}] 临时混音清理失败 · {exc}")
+            if (not self._closing and res is source and task_id == self.current_task_id
+                    and any(t.task_id == task_id and t.sentence_mix_pending for t in self.tasks)
+                    and self._edit_source_matches(task_id)):
+                self._mix_timer.start()
             self.lbl_status.setText("已切集或修改了字幕、音源或设置，保留原有混音。")
             return
+        position = self.waveform_widget.canvas.playhead_ms
+        preview, self._sentence_preview = self._sentence_preview, None
         self.audio_panel.release_sources()
         try:
             worker.commit_mix()
@@ -2086,6 +2173,9 @@ class MainWindow(QMainWindow):
             self.audio_panel.set_audio_sources(res.extracted_wav_path, res.processed_wav_path, res.audio_report)
             self._storage_error(f"混音保存失败，已保留原有音频 · {exc}")
             return
+        for task in self.tasks:
+            if task.task_id == task_id:
+                task.sentence_mix_pending = False
         res.processed_wav_path = worker.output_wav_path
         res.delivery_qc = confirmation_status(res.script_match_report)
         res.audio_report = out.report
@@ -2096,9 +2186,32 @@ class MainWindow(QMainWindow):
         self._sync_edited_result(task_id)
         if task_id == self.current_task_id:
             self._display_pipeline_result(res)
+            if preview:
+                self.audio_panel.play_interval(*preview, processed=True)
+            else:
+                self.audio_panel.seek_to_ms(position)
         self.lbl_status.setText(f"音频均衡已更新：{out.report.before_lufs:.1f} → {out.report.after_lufs:.1f} LUFS")
 
+    def _split_at_playhead(self):
+        self.audio_panel.pause_preview()
+        canvas = self.waveform_widget.canvas
+        idx = canvas.cue_at(canvas.playhead_ms)
+        if idx < 0:
+            self.lbl_status.setText("请在时间轴上点击要切的位置，让红线落在字幕内。")
+            return
+        self.subtitle_editor.split_at(idx, canvas.playhead_ms)
+
+    def _merge_neighbor(self, direction: int):
+        canvas = self.waveform_widget.canvas
+        idx = canvas.selected_cue_idx
+        other = idx + direction
+        if 0 <= idx < len(canvas.cues) and 0 <= other < len(canvas.cues):
+            self.audio_panel.pause_preview()
+            self.subtitle_editor.merge_range(min(idx, other), max(idx, other))
+
     def _on_canvas_cue_selected(self, idx: int) -> None:
+        self.audio_panel.pause_preview()
+        self._last_scrub_cue_idx = idx
         self.subtitle_editor.select_cue_index(idx)
         res = self.results.get(self.current_task_id)
         if res and 0 <= idx < len(res.processed_cues):
@@ -2109,8 +2222,10 @@ class MainWindow(QMainWindow):
         res = self.results.get(self.current_task_id)
         if res and 0 <= idx < len(res.processed_cues):
             cue = res.processed_cues[idx]
-            self.waveform_widget.canvas.focus_time_ms(cue.start_ms)
-            self.audio_panel.seek_to_ms(cue.start_ms)
+            canvas = self.waveform_widget.canvas
+            if canvas.cue_at(canvas.playhead_ms) != idx:
+                canvas.focus_time_ms(cue.start_ms)
+                self.audio_panel.seek_to_ms(cue.start_ms)
             self.template_panel.set_preview_sample_text(cue.raw_text)
 
     def _on_anomaly_clicked(self, start_ms: int, cue_index: object) -> None:
@@ -2123,6 +2238,14 @@ class MainWindow(QMainWindow):
         self.audio_panel.seek_to_ms(start_ms)
 
     def _reexport_current(self) -> None:
+        if any(t.task_id == self.current_task_id and t.sentence_mix_pending for t in self.tasks):
+            if self._relevel_source is None:
+                self._mix_timer.start()
+            self.lbl_status.setText("正在应用本句音量，完成后请重新导出。")
+            return
+        if self._mix_timer.isActive() or self._relevel_source is not None:
+            self.lbl_status.setText("音量调整正在应用，请稍后再导出。")
+            return
         res = self.results.get(self.current_task_id)
         if res is None:
             QMessageBox.information(self, "提示", "当前集尚未处理完成。")
@@ -2218,6 +2341,26 @@ class MainWindow(QMainWindow):
         if self._pending_preview_text:
             self.template_panel.set_preview_sample_text(self._pending_preview_text)
 
+    def _step_video(self, direction: int, coarse: bool) -> None:
+        canvas = self.waveform_widget.canvas
+        duration = canvas.duration_ms or self.audio_panel.seek_slider.maximum()
+        if not duration:
+            return
+        self.audio_panel.pause_preview()
+        now = self.monitor.position_ms
+        if coarse:
+            target = max(0, min(duration, now + direction * 2000))
+        else:
+            fps = self.subtitle_editor.frame_rate
+            # Compute absolute frame timestamps to avoid accumulating rounded
+            # milliseconds at 24, 24000/1001 and 30000/1001 fps.
+            count = max(1, round(duration * fps / 1000))
+            current = ((2 * now + 1) * fps) // 2000
+            frame = max(0, min(count - 1, current + direction))
+            target = round(frame * 1000 / fps)
+        self._on_canvas_playhead_seeked(target)
+        canvas.set_playhead(target)
+
     def eventFilter(self, obj, event) -> bool:
         etype = event.type()
         if etype == QEvent.Type.Resize and obj is self.viewer:
@@ -2227,14 +2370,16 @@ class MainWindow(QMainWindow):
             if key in (Qt.Key.Key_Space, Qt.Key.Key_Left, Qt.Key.Key_Right):
                 if self._closing or self._batch is not None or not self.audio_panel.isEnabled():
                     return False
-                if isinstance(obj, QWidget) and obj.window() is not self:
+                if isinstance(obj, QWidget) and obj.window() not in (self, self._video_preview):
                     return False
                 if event.modifiers() & ~Qt.KeyboardModifier.ShiftModifier:
                     return False
                 fw = QApplication.focusWidget()
-                if fw is not None and fw.window() is not self:
+                if fw is not None and fw.window() not in (self, self._video_preview):
                     return False
-                if isinstance(fw, (QLineEdit, QPlainTextEdit, QTextEdit, QAbstractSpinBox, QComboBox, QAbstractSlider)):
+                if isinstance(fw, (QLineEdit, QPlainTextEdit, QTextEdit, QAbstractSpinBox, QComboBox)):
+                    return False
+                if isinstance(fw, QAbstractSlider) and fw is not self.audio_panel.seek_slider:
                     return False
                 if self.subtitle_editor.table.state() == QAbstractItemView.State.EditingState:
                     return False
@@ -2246,12 +2391,8 @@ class MainWindow(QMainWindow):
 
                 if key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
                     if etype == QEvent.Type.KeyPress:
-                        step = 2000 if (event.modifiers() & Qt.KeyboardModifier.ShiftModifier) else 500
-                        delta = -step if key == Qt.Key.Key_Left else step
-                        cur_ms = self.waveform_widget.canvas.playhead_ms
-                        new_ms = max(0, cur_ms + delta)
-                        self.audio_panel.scrub_to_ms(new_ms)
-                        self.waveform_widget.canvas.focus_time_ms(new_ms)
+                        self._step_video(-1 if key == Qt.Key.Key_Left else 1,
+                                         bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier))
                     return True
         return super().eventFilter(obj, event)
 
@@ -2363,6 +2504,70 @@ class MainWindow(QMainWindow):
         if cfg:
             self.audio_panel.set_config(cfg, emit_signal=True)
 
+    def _render_sentence_volume(self):
+        if self._closing or self._batch:
+            return
+        if self._relevel_source is not None or (self._relevel_worker and self._relevel_worker.isRunning()):
+            self._mix_timer.start()
+            return
+        self._relevel_current_audio()
+
+    def _adjust_sentence_volume(self):
+        from drama_studio.gui.widgets.edit_tools import SentenceVolumeDialog
+        timeline = self.waveform_widget
+        if timeline.point_action.isChecked():
+            timeline.point_action.setChecked(False)
+            self.lbl_status.setText("已结束打点。在「音频」中重新均衡本集即可试听音量点。")
+            return
+        task = next((t for t in self.tasks if t.task_id == self.current_task_id), None)
+        res = self.results.get(self.current_task_id)
+        idx = timeline.canvas.selected_cue_idx
+        if not task or not res or not 0 <= idx < len(res.processed_cues):
+            self.lbl_status.setText("先单击时间轴上的一句字幕，再点「本句音量」。")
+            return
+        if res.delivery_qc.get("status") == "preview" or not self._edit_source_matches(task.task_id):
+            self.lbl_status.setText("请先完成本集处理，再调整本句音量。")
+            return
+        self.audio_panel.pause_preview()
+        cue = res.processed_cues[idx]
+        bounds = (cue.start_ms, cue.end_ms)
+        ranges = deepcopy(task.gain_ranges)
+        old = next((r for r in reversed(ranges) if (r.start_ms, r.end_ms) == bounds
+                    and r.sentence), None)
+        initial = old.gain_db if old else 0
+        dlg = SentenceVolumeDialog(cue, initial, self)
+        accepted = dlg.exec() == QDialog.DialogCode.Accepted
+        db = dlg.db
+        dlg.deleteLater()
+        if not accepted or db == initial or task.task_id != self.current_task_id:
+            return
+        self._set_sentence_volume(task, bounds, db, preview=True)
+
+    def _set_sentence_volume(self, task, bounds, db, *, preview=False):
+        ranges = deepcopy(task.gain_ranges)
+        old = next((r for r in ranges if r.sentence and (r.start_ms, r.end_ms) == bounds), None)
+        if (old.gain_db if old else 0) == db:
+            return
+        if old:
+            ranges.remove(old)
+        if db:
+            ranges.append(GainRange(*bounds, db, sentence=True))
+
+        def apply(values):
+            task.gain_ranges = deepcopy(values)
+            task.sentence_mix_pending = True
+            task.qc_status = "pending"
+            task.status_message = "本句音量待应用"
+            self._save_queue()
+            if self.current_task_id == task.task_id:
+                self._sentence_preview = bounds if preview and values == ranges else None
+                self._mix_timer.start()
+                self.lbl_status.setText("正在应用本句音量…")
+
+        cmd = ReplaceManualGainCommand("调整本句音量", task.gain_ranges, ranges, apply)
+        cmd.task_id = task.task_id
+        self.undo_stack.push(cmd)
+
     def _edit_gain_ranges(self):
         from drama_studio.gui.widgets.edit_tools import RangeEditor
         task = next((t for t in self.tasks if t.task_id == self.current_task_id), None)
@@ -2429,7 +2634,68 @@ class MainWindow(QMainWindow):
             self._select_workspace("template" if visible else "review")
         self.store.save_prefs()
 
+    def enable_system_tray(self) -> None:
+        """Only the interactive desktop entry point opts into close-to-tray."""
+        if self._tray is not None:
+            return
+        self._tray = QSystemTrayIcon(self.windowIcon(), self)
+        self._tray.setToolTip(__brand_name__)
+        menu = QMenu(self)
+        menu.addAction("显示主窗口", self.show_main_window)
+        menu.addSeparator()
+        menu.addAction(self.act_exit)
+        self._tray.setContextMenu(menu)
+        self._tray.activated.connect(self._on_tray_activated)
+        self._tray.messageClicked.connect(self.show_main_window)
+        self._tray.show()
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
+            self.show_main_window()
+
+    def show_main_window(self) -> None:
+        if self.isMinimized():
+            self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.show()
+        target = QApplication.activeModalWidget() or self
+        target.raise_()
+        target.activateWindow()
+
+    def _move_to_background(self) -> None:
+        self.audio_panel.pause_preview()
+        for dialog in (self._video_preview, self._job_center):
+            if dialog is not None:
+                dialog.hide()
+        tray = self._tray
+        if not tray or not tray.isVisible() or tray.icon().isNull() or not tray.isSystemTrayAvailable():
+            # Keep a way back into the workbench while Explorer is unavailable.
+            self.showMinimized()
+            return
+        self.hide()
+        if not self._tray_hint_shown and tray.supportsMessages():
+            self._tray_hint_shown = True
+            tray.showMessage(
+                f"{__brand_name__}正在后台运行",
+                "单击托盘图标可恢复窗口，右键可退出。正在处理的任务会继续运行。",
+                QSystemTrayIcon.MessageIcon.Information, 3500,
+            )
+
+    def _request_exit(self) -> None:
+        if self._closing:
+            return
+        if QApplication.activeModalWidget() is not None:
+            self.show_main_window()
+            return
+        self._closing = True
+        self.close()
+
     def closeEvent(self, event) -> None:
+        app = QApplication.instance()
+        if self._tray is not None and not self._closing and app is not None and not app.isSavingSession():
+            event.ignore()
+            self._move_to_background()
+            return
+
         from drama_studio.align.runtime import MODEL_POOL
 
         self._closing = True
@@ -2464,15 +2730,19 @@ class MainWindow(QMainWindow):
         self._master_timer.stop()
         self._master_pool.shutdown(wait=False, cancel_futures=True)
         self._save_queue()
-        app = QApplication.instance()
         if app is not None:
             app.removeEventFilter(self)
         if self._video_preview is not None:
             self._video_preview.close()
+        if self._job_center is not None:
+            self._job_center.close()
+        if self._tray is not None:
+            self._tray.hide()
         self.audio_panel.release_sources()
         MODEL_POOL.unload_all()
         self.run_log.close()
         super().closeEvent(event)
+        self.shutdownFinished.emit()
 
     # ------------------------------------------------------------------
     # Master Script Extraction & 小鹿的妙妙工具箱 / DaVinci Resolve Linkage
@@ -2786,10 +3056,7 @@ class MainWindow(QMainWindow):
             self.import_paths(import_targets)
             self.lbl_status.setText(f"已从小鹿接收 {len(import_targets)} 个粗剪/目录项（{proj_name or '当前项目'}）")
 
-        if self.isMinimized():
-            self.showNormal()
-        self.raise_()
-        self.activateWindow()
+        self.show_main_window()
 
         if auto_start and import_targets:
             selected, _ = pair_media_files(import_targets)

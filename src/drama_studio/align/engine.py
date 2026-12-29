@@ -30,6 +30,7 @@ from drama_studio.nlp.punctuation import (
     detect_text_language,
     extract_canonical_spoken_sequence,
     strip_display_punctuation,
+    sentence_ends,
 )
 from drama_studio.nlp.script_io import (
     ScriptAlignmentResult,
@@ -38,6 +39,7 @@ from drama_studio.nlp.script_io import (
     parse_dialogue_script,
 )
 from drama_studio.nlp.segmenter import (
+    enforce_sentence_breaks,
     UnitToken,
     build_unit_tokens,
     format_single_cue_without_split,
@@ -619,6 +621,7 @@ def _apply_padding_and_merge(
                 if (
                     prev.turn_id == cue.turn_id
                     and not ends_with_strong_punct
+                    and not (template.single_sentence and sentence_ends(prev_raw_stripped))
                     and min(prev_w, cur_w) <= template.short_merge_max_chars
                     and gap <= template.short_merge_max_gap_ms
                     and (cue.end_ms - prev.start_ms) <= template.max_duration_ms
@@ -674,6 +677,14 @@ def run_quality_checks(
     for idx, cue in enumerate(cues):
         cue.anomaly_flags.clear()
         text = cue.effective_text
+        if template.single_sentence and len(sentence_ends(text)) > 1:
+            msg = "同一条字幕有多个句末标点"
+            cue.anomaly_flags.append(msg)
+            anomalies.append(AnomalyItem(
+                anomaly_type=AnomalyType.LAYOUT_WARNING, severity=AnomalySeverity.WARNING,
+                start_ms=cue.start_ms, end_ms=cue.end_ms, cue_index=cue.index, message=msg,
+                suggestion="在时间轴将红线移到下一句开头，点击「分割字幕」，或按当前模板重排。",
+            ))
         lines = cue.lines()
         dur = cue.duration_ms
         max_w = measure_text_width(text, eff_width_mode)
@@ -1100,6 +1111,7 @@ def relayout_cues_with_template(
         pad_mask=pad_mask,
         vad_spans=vad_spans,
     )
+    final_cues = enforce_sentence_breaks(final_cues, template)
     ok, _ = verify_text_integrity(source, final_cues)
     anomalies = run_quality_checks(final_cues, template, vad_spans, audio_16k, duration_ms)
     return final_cues, anomalies, ok
@@ -1743,6 +1755,7 @@ def segment_aligned_windows_to_cues(
         video_fps=video_fps,
         vad_spans=vad_spans,
     )
+    final_cues = enforce_sentence_breaks(final_cues, template)
     integrity_ok, integrity_msg = verify_text_integrity(raw_cues, final_cues)
 
     anomalies = list(align_stage.pre_warnings) + run_quality_checks(

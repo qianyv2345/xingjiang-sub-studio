@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
@@ -29,6 +31,7 @@ class AnomalyAndLogPanel(QWidget):
     anomalyClicked = Signal(int, object)
     anomaliesCountChanged = Signal(int)
     recheckRequested = Signal()
+    modifiedChanged = Signal(list)
 
     def __init__(self, parent: QWidget | None = None, *, embedded: bool = False) -> None:
         super().__init__(parent)
@@ -38,6 +41,7 @@ class AnomalyAndLogPanel(QWidget):
         self._theme_mode: str = "light"
         self._context = ""
         self._ignored = set()
+        self._modified: set[str] = set()
         self._all_items = []
         self._build_ui()
 
@@ -94,12 +98,19 @@ class AnomalyAndLogPanel(QWidget):
         bar.setSpacing(3)
         self.btn_recheck = button("重新检查", "refresh", "按当前字幕和音轨重新检查", style="Slim", size=15)
         self.btn_recheck.clicked.connect(self.recheckRequested.emit)
+        self.btn_modified = button("已修改", "check", "标记本条已修改，保留质检记录，严重问题需重新检查", style="Slim")
+        self.btn_modified.clicked.connect(self.toggle_modified)
+        self.btn_history = button("", "visible", "查看本集标记为已修改的提示", size=14)
+        self.btn_history.setCheckable(True)
+        self.btn_history.clicked.connect(lambda: self.set_anomalies(self._all_items))
         self.btn_ignore = button("忽略这条", "hidden", "隐藏提示，严重问题不能忽略", size=14)
         self.btn_ignore.clicked.connect(self.ignore_current)
         self.btn_restore = button("恢复显示", "visible", "恢复本集已忽略的提示", size=14)
         self.btn_restore.clicked.connect(self.restore_ignored)
         bar.addWidget(self.btn_recheck)
         bar.addStretch()
+        bar.addWidget(self.btn_history)
+        bar.addWidget(self.btn_modified)
         bar.addWidget(self.btn_ignore)
         bar.addWidget(self.btn_restore)
         a_lay.addLayout(bar)
@@ -136,7 +147,19 @@ class AnomalyAndLogPanel(QWidget):
             lay.addWidget(self.tabs)
 
     def _key(self, a):
-        return self._context, a.anomaly_type.value, a.start_ms, a.end_ms, a.message
+        return self._context, json.dumps(
+            [a.anomaly_type.value, a.severity.value, a.cue_index, a.start_ms, a.end_ms, a.message],
+            ensure_ascii=False,
+        )
+
+    def toggle_modified(self):
+        i = self.table.currentRow()
+        if not 0 <= i < len(self._anomalies) or self._anomalies[i].severity == AnomalySeverity.ERROR:
+            return
+        key = self._key(self._anomalies[i])[1]
+        self._modified.symmetric_difference_update({key})
+        self.modifiedChanged.emit(sorted(self._modified))
+        self.set_anomalies(self._all_items)
 
     def ignore_current(self):
         i = self.table.currentRow()
@@ -148,21 +171,44 @@ class AnomalyAndLogPanel(QWidget):
         self._ignored = {key for key in self._ignored if key[0] != self._context}
         self.set_anomalies(self._all_items)
 
-    def set_anomalies(self, anomalies: list[AnomalyItem], *, context=None) -> None:
-        if context is not None:
+    def set_anomalies(self, anomalies: list[AnomalyItem], *, context=None, modified=None) -> None:
+        if context is not None and context != self._context:
             self._context = context
+            self._modified.clear()
+            self.btn_history.setChecked(False)
+        if modified is not None:
+            self._modified = set(modified)
         self._all_items = list(anomalies)
-        anomalies = [a for a in self._all_items if self._key(a) not in self._ignored]
+        pending, done = [], []
+        for item in self._all_items:
+            key = self._key(item)
+            if item.severity == AnomalySeverity.ERROR:
+                pending.append(item)
+            elif key[1] in self._modified:
+                done.append(item)
+            elif key not in self._ignored:
+                pending.append(item)
+        if not done:
+            self.btn_history.setChecked(False)
+        history = self.btn_history.isChecked()
+        self.btn_history.setVisible(bool(done))
+        self.btn_history.setText(f"返回待处理 {len(pending)}" if history else f"查看已修改 {len(done)}")
+        self.btn_modified.setText("撤销标记" if history else "已修改")
+        self.btn_modified.setToolTip("恢复为待处理" if history else "标记本条已修改，保留质检记录，严重问题需重新检查")
+        self.btn_ignore.setVisible(not history)
+        self.empty.setText(f"待处理已清空，已修改 {len(done)} 条" if done else "暂时没有检查提示")
+        anomalies = done if history else pending
         self._anomalies = anomalies
         if self.tabs is not None:
-            self.tabs.setTabText(0, f"异常区间检查 ({len(anomalies)})")
-        self.anomaliesCountChanged.emit(len(anomalies))
+            self.tabs.setTabText(0, f"异常区间检查 ({len(pending)})")
+        self.anomaliesCountChanged.emit(len(pending))
         current_key = self.table.currentRow() if context is None else -1
         self.table.setRowCount(len(anomalies))
         self.table.setVisible(bool(anomalies))
         self.empty.setVisible(not anomalies)
         self.detail.setVisible(bool(anomalies))
         self.btn_restore.setEnabled(any(key[0] == self._context for key in self._ignored))
+        self.btn_restore.setVisible(not history and self.btn_restore.isEnabled())
 
         pal = get_palette(self._theme_mode)
         sev_map = {
@@ -203,6 +249,7 @@ class AnomalyAndLogPanel(QWidget):
 
     def _show_detail(self, row: int, *_args):
         item = self._anomalies[row] if 0 <= row < len(self._anomalies) else None
+        self.btn_modified.setEnabled(bool(item and item.severity != AnomalySeverity.ERROR))
         self.btn_ignore.setEnabled(bool(item and item.severity != AnomalySeverity.ERROR))
         self.detail.setPlainText("\n".join(filter(None, (item.message, item.suggestion))) if item else "")
 

@@ -9,10 +9,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import secrets
 import threading
 from typing import Any, Callable
 import urllib.error
@@ -67,6 +69,26 @@ def xiaolu_context_file_path() -> Path:
 def xingjiang_bridge_file_path() -> Path:
     local_app = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
     return local_app / "XiaoluToolbox" / "xingjiang_bridge" / "xingjiang.json"
+
+
+def activate_running_studio(profile_dir: Path) -> bool:
+    """Reuse the existing loopback bridge when the same desktop profile is reopened."""
+    try:
+        info = json.loads(xingjiang_bridge_file_path().read_text(encoding="utf-8"))
+        if not isinstance(info, dict) or info.get("activationProfile") != str(profile_dir.resolve()):
+            return False
+        port = info.get("port")
+        if not isinstance(port, int) or not 0 < port < 65536:
+            return False
+        connection = HTTPConnection("127.0.0.1", port, timeout=0.75)
+        try:
+            connection.request("POST", "/api/activate")
+            response = connection.getresponse()
+            return response.status == 200 and json.loads(response.read(256)) == {"activated": True}
+        finally:
+            connection.close()
+    except (OSError, ValueError, HTTPException):
+        return False
 
 
 def read_xiaolu_context(*, query_live_http: bool = False, timeout_sec: float = 0.35) -> XiaoluContext | None:
@@ -210,8 +232,16 @@ class XingJiangBridgeServer:
         on_handoff: Callable[[dict[str, Any]], None],
         get_status: Callable[[], dict[str, Any]],
         bridge_file: Path | None = None,
+        on_activate: Callable[[], None] | None = None,
+        profile_dir: Path | None = None,
+        control: Callable[[dict], dict] | None = None,
     ) -> None:
         self._on_handoff = on_handoff
+        self._on_activate = on_activate
+        self._profile_dir = profile_dir
+        self._control = control
+        self._access = ""
+        self._control_file = profile_dir / "bridge" / "ai-control.json" if profile_dir else None
         self._get_status = get_status
         self._bridge_file = bridge_file or xingjiang_bridge_file_path()
         self._server: ThreadingHTTPServer | None = None
@@ -232,6 +262,7 @@ class XingJiangBridgeServer:
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 self.wfile.write(body)
 
@@ -243,7 +274,39 @@ class XingJiangBridgeServer:
                     return
                 self._send_json(404, {"ok": False, "error": "not found"})
 
+            def _handle_control(self):
+                token = parent._access
+                if not token or parent._control is None:
+                    self._send_json(404, {"ok": False, "error": "disabled"})
+                    return
+                auth = self.headers.get("Authorization", "")
+                if (self.headers.get("Origin") is not None or not auth.isascii()
+                        or not secrets.compare_digest(auth, "Bearer " + token)):
+                    self._send_json(403, {"ok": False, "error": "forbidden"})
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if (self.headers.get_content_type() != "application/json" or not 0 < length <= 262144
+                            or self.headers.get("Transfer-Encoding")):
+                        raise ValueError
+                    self.connection.settimeout(8)
+                    payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                    if not isinstance(payload, dict) or token != parent._access:
+                        raise ValueError
+                    result = parent._control(payload)
+                except (ValueError, OSError, RecursionError):
+                    self._send_json(400, {"ok": False, "error": "invalid_request"})
+                    return
+                self._send_json(200 if result.get("ok") else 409, result)
+
             def do_POST(self) -> None:  # noqa: N802
+                if self.path == "/api/ai/v1":
+                    self._handle_control()
+                    return
+                if self.path.rstrip("/") == "/api/activate" and parent._on_activate is not None:
+                    parent._on_activate()
+                    self._send_json(200, {"activated": True})
+                    return
                 if self.path.rstrip("/") != "/api/handoff":
                     self._send_json(404, {"ok": False, "error": "not found"})
                     return
@@ -286,11 +349,32 @@ class XingJiangBridgeServer:
             "scriptArgs": [] if getattr(sys, "frozen", False) else ["-m", "drama_studio"],
             "updatedUtc": datetime.now(timezone.utc).isoformat(),
         }
+        if self._on_activate is not None and self._profile_dir is not None:
+            info["activationProfile"] = str(self._profile_dir.resolve())
         tmp = self._bridge_file.with_suffix(".tmp")
         tmp.write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(self._bridge_file)
 
+    def enable_control(self, enabled: bool) -> None:
+        from drama_studio.storage import write_json
+        path = self._control_file
+        self._access = ""
+        if not path or not self._control:
+            return
+        if enabled and self.port:
+            token = secrets.token_urlsafe(32)
+            write_json(path, {"protocol": 1, "port": self.port, "pid": os.getpid(), "token": token})
+            self._access = token
+        elif path.exists():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and data.get("port") == self.port and data.get("pid") == os.getpid():
+                    path.unlink(missing_ok=True)
+            except (ValueError, OSError):
+                pass
+
     def stop(self) -> None:
+        self.enable_control(False)
         srv = self._server
         self._server = None
         if srv is not None:

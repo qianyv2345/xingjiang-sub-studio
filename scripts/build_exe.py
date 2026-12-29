@@ -397,8 +397,12 @@ def copy_package_documents(root: Path, output: Path) -> None:
         "docs/PROJECT_AUDIT.md", "docs/DEVELOPMENT_PROGRESS.md",
         "docs/SCRIPT_PARSER_RESEARCH.md", "docs/BENCHMARK_RESULTS.md",
         "docs/INTEGRATION_PROTOCOL.md", "docs/REPAIR_2026-12-27.md",
-        "docs/STUDIO_1.2.0.md",
+        "docs/STUDIO_1.2.0.md", "docs/AI_CONTROL.md",
     )
+    client = root / "src" / "drama_studio" / "bridge" / "ai_client.py"
+    if client.is_file():
+        (output / "scripts").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(client, output / "scripts" / "xingjiang_ai.py")
     for relative in relative_paths:
         source = root / relative
         if source.is_file():

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import replace
 from fractions import Fraction
 
 from PySide6.QtCore import QEvent, QItemSelectionModel, QRect, QSignalBlocker, Qt, QTimer, Signal
@@ -27,8 +28,8 @@ from drama_studio.gui.widgets.process_panels import EpisodeSetup
 from drama_studio.gui.widgets.workbench import scroll_page
 from drama_studio.gui.widgets.studio_controls import button, icon, label, rule
 from drama_studio.models import SubtitleCue, SubtitleTemplate
-from drama_studio.nlp.punctuation import extract_canonical_spoken_sequence
-from drama_studio.nlp.segmenter import measure_text_width, width_fits_limit
+from drama_studio.nlp.punctuation import extract_canonical_spoken_sequence, single_ending_display
+from drama_studio.nlp.segmenter import enforce_sentence_breaks, measure_text_width, split_cue, width_fits_limit
 from drama_studio.nlp.srt_io import format_srt_time
 
 
@@ -127,7 +128,7 @@ class SubtitleEditorPanel(GlassCard):
         self.chk_only_anomaly.setToolTip("仅显示带有异常标记的字幕")
         self.chk_only_anomaly.toggled.connect(self._refresh_table)
         self.btn_merge = button("", "merge", "合并相邻字幕  Ctrl 或 Shift 多选")
-        self.btn_split = button("", "split", "拆分这一条字幕")
+        self.btn_split = button("", "split", "自动按句末或词边界分割。精确分割请在时间轴按 Ctrl+B")
         self.btn_shift_back = button("", "back", "将所选字幕提前 1 帧")
         self.btn_shift_fwd = button("", "forward", "将所选字幕延后 1 帧")
         self.btn_relayout = button("重排", "refresh", "按当前排版模板重新断句", style="Link",
@@ -235,8 +236,11 @@ class SubtitleEditorPanel(GlassCard):
 
     def set_data(self, cues: list[SubtitleCue], template: SubtitleTemplate) -> None:
         self._cues = deepcopy(cues)
-        self._template = deepcopy(template)
+        self.set_template(template)
         self._refresh_table()
+
+    def set_template(self, template):
+        self._template = deepcopy(template)
 
     def select_cue_index(self, cue_idx: int, *, follow: bool = False) -> None:
         if follow and len(self.table.selectionModel().selectedRows()) > 1:
@@ -423,6 +427,10 @@ class SubtitleEditorPanel(GlassCard):
         before = deepcopy(self._cues)
         after = deepcopy(self._cues)
         after[c_idx].display_text = new_text
+        if self._template.single_sentence:
+            after[c_idx:c_idx + 1] = enforce_sentence_breaks([after[c_idx]], self._template)
+            for index, cue in enumerate(after, 1):
+                cue.index = index
         self._cues = after
         self.cuesEdited.emit(f"编辑第 {c_idx + 1} 条字幕文本", before, after)
         self._refresh_table()
@@ -436,12 +444,19 @@ class SubtitleEditorPanel(GlassCard):
             QMessageBox.warning(self, "提示", "只能合并连续相邻的字幕条目。")
             return
 
+        self.merge_range(sel[0], sel[-1])
+
+    def merge_range(self, first: int, last: int) -> None:
+        if not 0 <= first < last < len(self._cues):
+            return
         before = deepcopy(self._cues)
         after = deepcopy(self._cues)
-        group = after[sel[0] : sel[-1] + 1]
+        group = after[first:last + 1]
         separator = " " if self._template.language == "en" else ""
         merged_raw = separator.join(c.raw_text.replace("\n", separator).strip() for c in group)
         merged_disp = separator.join(c.effective_text.replace("\n", separator).strip() for c in group)
+        if self._template.single_sentence:
+            merged_disp = single_ending_display(merged_disp)
         avg_conf = sum(c.confidence for c in group) / len(group)
 
         merged_cue = SubtitleCue(
@@ -454,95 +469,51 @@ class SubtitleEditorPanel(GlassCard):
             orig_end_ms=group[-1].orig_end_ms,
             confidence=avg_conf,
             char_timings=[ct for c in group for ct in c.char_timings],
-            source_cue_indices=[idx for c in group for idx in c.source_cue_indices],
+            source_cue_indices=list(dict.fromkeys(idx for c in group for idx in c.source_cue_indices)),
+            turn_id=group[0].turn_id, locked=any(c.locked for c in group),
+            src_win_start_ms=group[0].src_win_start_ms, src_win_end_ms=group[-1].src_win_end_ms,
         )
-        new_list = after[: sel[0]] + [merged_cue] + after[sel[-1] + 1 :]
+        new_list = after[:first] + [merged_cue] + after[last + 1:]
         for i, c in enumerate(new_list, start=1):
             c.index = i
         self._cues = new_list
-        self.cuesEdited.emit(f"合并第 {sel[0] + 1}~{sel[-1] + 1} 条字幕", before, new_list)
+        self.cuesEdited.emit(f"合并第 {first + 1}~{last + 1} 条字幕", before, new_list)
         self._refresh_table()
+        self.select_cue_index(first)
 
     def _split_selected(self) -> None:
         sel = self._selected_cue_indices()
         if len(sel) != 1:
             QMessageBox.information(self, "提示", "请选中 1 条字幕进行拆分。")
             return
-        idx = sel[0]
-        cue = self._cues[idx]
-        import re
-        english = self._template.language == "en"
-        separator = " " if english else ""
-        flat = cue.effective_text.replace("\n", separator).strip()
-        if cue.duration_ms < 161:
-            QMessageBox.information(self, "提示", "当前区间不足以容纳两条字幕。")
-            return
-        if len(flat) < 2:
-            QMessageBox.information(self, "提示", "该字幕字数太少，无法继续拆分。")
-            return
+        self.split_at(sel[0])
 
+    def split_at(self, idx: int, at_ms: int | None = None, *, interactive: bool = True) -> None:
+        cue = self._cues[idx]
+        # Re-cutting a manual merge can restore its hidden sentence marks.
+        # Never substitute raw text over a wording correction.
+        if (self._template.single_sentence and not self._template.remove_punctuation
+                and single_ending_display(cue.raw_text) == cue.effective_text):
+            cue = replace(cue, display_text=cue.raw_text)
+        try:
+            c1, c2 = split_cue(cue, self._template, at_ms)
+            if self._template.single_sentence:
+                for part in (c1, c2):
+                    part.display_text = single_ending_display(part.effective_text)
+        except ValueError as exc:
+            if not interactive:
+                raise
+            QMessageBox.information(self, "分割字幕", str(exc))
+            return
         before = deepcopy(self._cues)
         after = deepcopy(self._cues)
-        lines = cue.lines()
-        if len(lines) >= 2:
-            t1 = lines[0]
-            t2 = separator.join(lines[1:])
-        elif english:
-            breaks = [match.start() for match in re.finditer(r"\s+", flat)]
-            if not breaks:
-                QMessageBox.information(self, "提示", "单个英文单词应保留完整。")
-                return
-            split = min(breaks, key=lambda pos: abs(pos - len(flat) / 2))
-            t1, t2 = flat[:split].rstrip(), flat[split:].lstrip()
-        else:
-            mid = len(flat) // 2
-            t1 = flat[:mid]
-            t2 = flat[mid:]
-
-        split_ms = cue.start_ms + int(round(cue.duration_ms * (len(t1) / max(1, len(flat)))))
-        cut = 0
-        consumed = 0
-        for timing in cue.char_timings:
-            location = t1.casefold().find(timing.char.casefold(), consumed)
-            if location < 0:
-                break
-            consumed = location + len(timing.char)
-            cut += 1
-        if 0 < cut < len(cue.char_timings):
-            ct_idx = cut - 1
-            cand_ms = cue.char_timings[ct_idx].end_ms
-            if cue.start_ms + 80 <= cand_ms <= cue.end_ms - 80:
-                split_ms = cand_ms
-
-        gap = min(self._template.min_gap_ms, cue.duration_ms - 160, max(1, cue.duration_ms // 8))
-        split_ms = max(cue.start_ms + 80 + gap // 2, min(cue.end_ms - 80 - gap + gap // 2, split_ms))
-        c1 = SubtitleCue(
-            index=cue.index,
-            start_ms=cue.start_ms,
-            end_ms=max(cue.start_ms + 80, split_ms - gap // 2),
-            raw_text=t1,
-            display_text=t1,
-            confidence=cue.confidence,
-        )
-        c2 = SubtitleCue(
-            index=cue.index + 1,
-            start_ms=min(cue.end_ms - 80, c1.end_ms + gap),
-            end_ms=cue.end_ms,
-            raw_text=t2,
-            display_text=t2,
-            confidence=cue.confidence,
-        )
-        c1.char_timings = deepcopy(cue.char_timings[:cut])
-        c2.char_timings = deepcopy(cue.char_timings[cut:])
-        for part in (c1, c2):
-            part.turn_id = cue.turn_id
-            part.source_cue_indices = list(cue.source_cue_indices)
         new_list = after[:idx] + [c1, c2] + after[idx + 1 :]
         for i, c in enumerate(new_list, start=1):
             c.index = i
         self._cues = new_list
         self.cuesEdited.emit(f"拆分第 {idx + 1} 条字幕", before, new_list)
         self._refresh_table()
+        self.select_cue_index(idx + 1)
 
     def _nudge_frames(self, frames: int) -> None:
         sel = self._selected_cue_indices()

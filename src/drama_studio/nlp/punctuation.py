@@ -89,6 +89,47 @@ def is_protected_punct(text: str, idx: int) -> bool:
     return False
 
 
+_END_GROUP = re.compile(r"""[.?!…。？！]+["'”’」』》】）)\]]*""")
+
+
+def sentence_ends(text: str) -> list[int]:
+    """Offsets after punctuation clusters including closing quotes, excluding lexical dots."""
+    ends = []
+    for m in _END_GROUP.finditer(text):
+        pos = m.start()
+        if text[pos] == "." and text[pos + 1:pos + 2] not in (".", "?", "!", "…"):
+            if is_protected_punct(text, pos):
+                continue
+            # Initial before a name, e.g. J. Smith (but not the pronoun I).
+            if re.search(r"\b[A-HJ-Z]$", text[:pos]) and re.match(r"\s+[A-Z][a-z]", text[m.end():]):
+                continue
+        if any(c.isalnum() for c in text[ends[-1] if ends else 0:pos]):
+            ends.append(m.end())
+    return ends
+
+
+def single_ending_display(text: str) -> str:
+    """Keep lexical dots, quotes and the final sentence mark. Never modify source text."""
+    text = re.sub(r"^([\"'“‘（(]*)(?:\.{2,}|…+)\s*", r"\1", text.strip())
+    ends = sentence_ends(text)
+    if not ends:
+        return text
+    last = ends[-1]
+
+    def simplify(m):
+        if m.end() not in ends:
+            return m.group()
+        marks = m.group().rstrip("\"'”’」』》】）)]")
+        suffix = m.group()[len(marks):]
+        if m.end() != last:
+            return suffix
+        mark = next((c for c in marks if c in "?？"), None)
+        mark = mark or next((c for c in marks if c in "!！"), None)
+        return (mark or ("…" if len(marks) > 1 else marks)) + suffix
+
+    return _END_GROUP.sub(simplify, text).strip()
+
+
 def strip_display_punctuation(text: str, keep_inner_ellipsis: bool = False) -> str:
     """Remove standard subtitle punctuation while preserving decimals, hyphens, apostrophes, and abbrevs."""
     lines = text.splitlines()

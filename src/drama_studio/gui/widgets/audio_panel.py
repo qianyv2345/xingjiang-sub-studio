@@ -40,14 +40,21 @@ from drama_studio.models import AudioAnalysisReport, AudioLevelingConfig
 
 
 def _fmt_ms(ms: int) -> str:
-    minutes, tenths = divmod((max(0, int(ms)) + 50) // 100, 600)
-    return f"{minutes:02d}:{tenths // 10:02d}.{tenths % 10}"
+    minutes, rest = divmod(max(0, int(ms)), 60000)
+    return f"{minutes:02d}:{rest // 1000:02d}.{rest % 1000:03d}"
 
 
 class _SeekSlider(QSlider):
     """Jump directly to the pointer on press, while keeping native keyboard controls."""
 
+    _fine_origin: tuple[float, int] | None = None
+
     def _move_to(self, event) -> None:
+        if self._fine_origin is not None:
+            x, start = self._fine_origin
+            self.setSliderPosition(start + round(event.position().x() - x))
+            event.accept()
+            return
         option = QStyleOptionSlider()
         self.initStyleOption(option)
         bounds = self.style().subControlRect(
@@ -62,6 +69,8 @@ class _SeekSlider(QSlider):
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
+            self._fine_origin = ((event.position().x(), self.value())
+                                 if event.modifiers() & Qt.KeyboardModifier.ShiftModifier else None)
             self.setSliderDown(True)
             self._move_to(event)
         else:
@@ -77,6 +86,7 @@ class _SeekSlider(QSlider):
         if self.isSliderDown() and event.button() == Qt.MouseButton.LeftButton:
             self._move_to(event)
             self.setSliderDown(False)
+            self._fine_origin = None
         else:
             super().mouseReleaseEvent(event)
 
@@ -269,12 +279,12 @@ class AudioPanel(QWidget):
         seek = QHBoxLayout()
         seek.setSpacing(12)
         self.seek_slider = _SeekSlider(Qt.Orientation.Horizontal)
-        self.seek_slider.setRange(0, 1000)
+        self.seek_slider.setRange(0, 0)
         self.seek_slider.setAccessibleName("预览进度")
-        self.seek_slider.setToolTip("单击或拖动定位，处理后可以边拖边听")
+        self.seek_slider.setToolTip("单击定位，拖动试听，Shift + 拖动每像素微调 1 毫秒，← / → 逐帧")
         self.seek_slider.actionTriggered.connect(lambda _: self._on_slider_moved(self.seek_slider.sliderPosition()))
         self.seek_slider.sliderReleased.connect(self._scrubber.stop)
-        self.lbl_time = label("00:00.0 / 00:00.0", "MonoTimeLabel")
+        self.lbl_time = label("00:00.000 / 00:00.000", "MonoTimeLabel")
         seek.addWidget(self.lbl_time)
         seek.addWidget(self.seek_slider, 1)
         lay.addLayout(seek)
@@ -454,6 +464,7 @@ class AudioPanel(QWidget):
     def attach_monitor(self, monitor: StudioMonitor) -> None:
         self.monitor = monitor
         monitor.originalPosition.connect(self._on_player_pos)
+        monitor.clockSampled.connect(self._on_player_pos)
         monitor.originalPlaying.connect(self._set_playing)
         monitor.originalDuration.connect(self.set_video_duration)
         monitor.toggleRequested.connect(self.toggle_play)
@@ -617,14 +628,17 @@ class AudioPanel(QWidget):
                 self.player.play()
                 self._set_playing(True)
 
-    def play_interval(self, start_ms: int, end_ms: int) -> None:
+    def play_interval(self, start_ms: int, end_ms: int, *, processed: bool = False) -> None:
         """Audition a bounded excerpt without altering the mix or system volume."""
         if end_ms <= start_ms:
             return
         self._scrubber.stop()
         # A transcript review should start with the original recording. The
         # operator can still switch to B during playback for comparison.
-        if self._raw_wav and Path(self._raw_wav).is_file():
+        if processed and self._proc_wav and Path(self._proc_wav).is_file():
+            self._active_channel = "B"
+            self.btn_mode_b.setChecked(True)
+        elif self._raw_wav and Path(self._raw_wav).is_file():
             self._active_channel = "A"
             self.btn_mode_a.setChecked(True)
         target = self._active_wav_path()
@@ -671,6 +685,17 @@ class AudioPanel(QWidget):
     def _toggle_play(self) -> None:
         self.toggle_play()
 
+    def pause_preview(self) -> None:
+        """Silence the preview without resetting the playhead, even during an A/B switch."""
+        self._preview_end_ms = None
+        self._resume_after_switch = False
+        self._scrubber.stop()
+        if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self.player.pause()
+        if self.monitor:
+            self.monitor.pause_original()
+        self._set_playing(False)
+
     def stop_audio(self) -> None:
         self._preview_end_ms = self._pending_seek_ms = None
         self._resume_after_switch = False
@@ -713,8 +738,10 @@ class AudioPanel(QWidget):
             if self.monitor and self.monitor.position_ms != clamped:
                 self.monitor.seek(clamped)
         if self._duration_ms > 0 and not self.seek_slider.isSliderDown():
-            self.seek_slider.setValue(int(round(clamped * 1000.0 / self._duration_ms)))
+            self.seek_slider.setValue(clamped)
         self.lbl_time.setText(f"{_fmt_ms(clamped)} / {_fmt_ms(self._duration_ms)}")
+        if self.monitor and self.monitor.standalone:
+            self.playheadUpdated.emit(clamped)
 
     def scrub_to_ms(self, ms: int) -> None:
         """Move playhead continuously with real-time PCM audio preview while paused."""
@@ -729,8 +756,7 @@ class AudioPanel(QWidget):
     def _on_slider_moved(self, val: int) -> None:
         if self._duration_ms <= 0:
             return
-        ms = int(round(val * self._duration_ms / 1000.0))
-        self.scrub_to_ms(ms)
+        self.scrub_to_ms(val)
 
     def _on_player_pos(self, pos_ms: int) -> None:
         if self._preview_end_ms is not None and pos_ms >= self._preview_end_ms:
@@ -740,11 +766,13 @@ class AudioPanel(QWidget):
             self.player.pause()
             self._set_playing(False)
         if self._duration_ms > 0 and not self.seek_slider.isSliderDown():
-            self.seek_slider.setValue(int(round(pos_ms * 1000.0 / self._duration_ms)))
+            self.seek_slider.setValue(pos_ms)
         self.lbl_time.setText(f"{_fmt_ms(pos_ms)} / {_fmt_ms(self._duration_ms)}")
         self.playheadUpdated.emit(pos_ms)
 
     def _on_player_dur(self, dur_ms: int) -> None:
         self._duration_ms = max(0, dur_ms or self._video_duration)
+        self.seek_slider.setRange(0, self._duration_ms)
         pos = self.monitor.position_ms if self.monitor and self.monitor.standalone else self.player.position()
+        self.seek_slider.setValue(pos)
         self.lbl_time.setText(f"{_fmt_ms(pos)} / {_fmt_ms(self._duration_ms)}")

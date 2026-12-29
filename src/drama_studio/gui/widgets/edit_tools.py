@@ -14,12 +14,74 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QListWidget,
     QSpinBox,
+    QSlider,
     QVBoxLayout,
     QWidget,
 )
 from drama_studio.gui.widgets.studio_controls import button as studio_button, label as studio_label
 from drama_studio.gui.widgets.studio_monitor import StudioMonitor
 from drama_studio.models import GainRange
+
+
+class SentenceVolumeDialog(QDialog):
+    """Adjust one selected interval without exposing gain nodes or timestamps to edit."""
+
+    def __init__(self, cue, initial_db, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("本句音量")
+        self.setFixedWidth(420)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 18, 22, 18)
+        layout.setSpacing(14)
+        layout.addWidget(studio_label(f"第 {cue.index} 条    {cue.start_ms/1000:.3f} – {cue.end_ms/1000:.3f} 秒"))
+        line = studio_label(cue.effective_text, "SectionTitle")
+        line.setTextFormat(Qt.TextFormat.PlainText)
+        line.setWordWrap(True)
+        layout.addWidget(line)
+        self.value = studio_label("", "SectionTitle")
+        self.value.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.value)
+        adjust = QHBoxLayout()
+        self.down = studio_button("小一点", "remove", "减小 2 dB", style="Outline")
+        self.up = studio_button("大一点", "add", "增大 2 dB", style="Outline")
+        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider.setAccessibleName("本句音量调整（每格半分贝）")
+        self.slider.setRange(-24, 24)
+        self.slider.setValue(round(initial_db * 2))
+        self.slider.valueChanged.connect(self._show_value)
+        self.down.clicked.connect(lambda: self.slider.setValue(self.slider.value() - 4))
+        self.up.clicked.connect(lambda: self.slider.setValue(self.slider.value() + 4))
+        adjust.addWidget(self.down)
+        adjust.addWidget(self.slider, 1)
+        adjust.addWidget(self.up)
+        layout.addLayout(adjust)
+        self._show_value()
+        note = studio_label("本句时间内的对白和音效一起调整。应用后自动试听，可撤销。")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        actions = QHBoxLayout()
+        self.reset = studio_button("恢复默认", "undo", style="Link")
+        self.reset.clicked.connect(lambda: self.slider.setValue(0))
+        cancel = studio_button("取消")
+        cancel.clicked.connect(self.reject)
+        self.apply = studio_button("应用并试听", "play", style="PrimaryButton")
+        self.apply.clicked.connect(self.accept)
+        self.apply.setDefault(True)
+        self.slider.setFocus()
+        actions.addWidget(self.reset)
+        actions.addStretch()
+        actions.addWidget(cancel)
+        actions.addWidget(self.apply)
+        layout.addLayout(actions)
+
+    @property
+    def db(self):
+        return self.slider.value() / 2
+
+    def _show_value(self):
+        self.value.setText(f"{'调大' if self.db > 0 else '调小'} {abs(self.db):g} dB" if self.db else "保持均衡音量")
+        self.down.setEnabled(self.slider.value() > self.slider.minimum())
+        self.up.setEnabled(self.slider.value() < self.slider.maximum())
 
 
 class _MonitorSurface(QWidget):

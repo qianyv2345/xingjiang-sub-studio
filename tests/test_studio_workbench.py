@@ -18,7 +18,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QEvent, QItemSelectionModel, QPoint, QProcess, Qt
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QPlainTextEdit
+from PySide6.QtWidgets import QApplication, QPlainTextEdit, QSystemTrayIcon
 
 from drama_studio.batch import BatchRun
 from drama_studio.config import ConfigStore
@@ -79,6 +79,17 @@ def desktop(tmp_path):
         yield win
 
 
+@pytest.fixture
+def tray_window(desktop, monkeypatch):
+    monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", staticmethod(lambda: True))
+    monkeypatch.setattr(QSystemTrayIcon, "supportsMessages", staticmethod(lambda: False))
+    desktop.enable_system_tray()
+    try:
+        yield desktop
+    finally:
+        desktop._request_exit()
+
+
 def _select(win, tasks, index=0):
     win.tasks = tasks
     tid = tasks[index].task_id
@@ -116,6 +127,104 @@ def _result(win, tmp_path, *, duration=6000):
     _select(win, [task])
     _wait_for(lambda: win.audio_panel.player.duration() == 6000)
     return item
+
+
+def test_tray_hides_pauses_and_restores_the_same_workbench(tray_window, tmp_path, monkeypatch):
+    from PySide6.QtMultimedia import QMediaPlayer
+    from drama_studio.gui.widgets.job_center import JobCenter
+
+    win = tray_window
+    result = _result(win, tmp_path)
+    tray = win._tray
+    assert tray.isVisible() and not tray.icon().isNull()
+    monkeypatch.setattr(JobCenter, "refresh_resources", lambda self: None)
+    win.showMaximized()
+    win._open_job_center()
+    win._open_video_preview()
+    panel = win.audio_panel
+    panel.seek_to_ms(1400)
+    panel.toggle_play()
+    _wait_for(lambda: panel.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState)
+    assert not win.close()
+    assert not win.isVisible() and not win._closing and tray.isVisible()
+    assert not win._video_preview.isVisible() and not win._job_center.isVisible()
+    assert panel.player.playbackState() == QMediaPlayer.PlaybackState.PausedState
+    assert panel.player.position() >= 1300
+    tray.activated.emit(QSystemTrayIcon.ActivationReason.Context)
+    assert not win.isVisible()
+    tray.activated.emit(QSystemTrayIcon.ActivationReason.Trigger)
+    assert win.isVisible() and win.isMaximized()
+    assert win.results[win.current_task_id] is result
+    assert not win.close()
+    tray.activated.emit(QSystemTrayIcon.ActivationReason.DoubleClick)
+    assert win.isVisible()
+    assert not win.close()
+    show, _, leave = tray.contextMenu().actions()
+    show.trigger()
+    assert win.isVisible()
+    assert not win.close()
+    assert leave is win.act_exit and leave in win.btn_settings.menu().actions()
+    finished = []
+    win.shutdownFinished.connect(lambda: finished.append(True))
+    leave.trigger()
+    assert win._closing and not tray.isVisible() and finished == [True]
+    assert panel.player.source().isEmpty()
+
+
+def test_tray_keeps_real_worker_and_bridge_alive(tray_window, tmp_path, monkeypatch):
+    from threading import Event
+    from drama_studio.bridge import xiaolu_bridge
+    from drama_studio.gui import workers
+
+    win = tray_window
+    result = _result(win, tmp_path)
+    entered, release = Event(), Event()
+
+    def pipeline(**kwargs):
+        entered.set()
+        if not release.wait(7):
+            raise RuntimeError("timed out")
+        kwargs["progress_cb"](0.9, "后台处理")
+        return result
+
+    monkeypatch.setattr(workers, "process_single_episode", pipeline)
+    monkeypatch.setattr(xiaolu_bridge, "xingjiang_bridge_file_path", lambda: tmp_path / "bridge.json")
+    win._xiaolu_server = xiaolu_bridge.XingJiangBridgeServer(
+        on_handoff=lambda payload: None, get_status=dict,
+        on_activate=win._activateRequested.emit, profile_dir=win.store.base_dir,
+    )
+    assert win._xiaolu_server.start()
+    win._xiaolu_poll_timer.start(60_000)
+    win._start_processing()
+    worker = win._proc_worker
+    try:
+        _wait_for(entered.is_set)
+        assert not win.close() and not win.isVisible()
+        assert not win._closing and not worker.cancel_token.is_cancelled
+        assert win._xiaolu_poll_timer.isActive()
+        assert not xiaolu_bridge.activate_running_studio(tmp_path / "other")
+    finally:
+        release.set()
+        assert worker.wait(5000)
+    _wait_for(lambda: win._proc_worker is None)
+    assert not win.isVisible() and win.tasks[0].status == "done"
+    assert xiaolu_bridge.activate_running_studio(win.store.base_dir)
+    _wait_for(win.isVisible)
+    assert not win.close()
+    win.act_exit.trigger()
+    assert not win._xiaolu_poll_timer.isActive()
+    assert not (tmp_path / "bridge.json").exists()
+    assert not xiaolu_bridge.activate_running_studio(win.store.base_dir)
+
+
+def test_missing_tray_minimizes_and_allows_settings_exit(tray_window, monkeypatch):
+    monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", staticmethod(lambda: False))
+    assert not tray_window.close()
+    assert tray_window.isMinimized() and not tray_window._closing
+    tray_window.show_main_window()
+    assert tray_window.isVisible() and not tray_window.isMinimized()
+    tray_window.act_exit.trigger()
+    assert not tray_window.isVisible() and not tray_window._tray.isVisible()
 
 
 def test_library_filters_and_empty_project_navigation(desktop, tmp_path):
@@ -212,7 +321,7 @@ def test_seek_slider_and_rapid_ab_preserve_pending_position(desktop, tmp_path):
     panel.set_audio_sources(result.extracted_wav_path, "", None)
     panel.switch_ab("B")
     assert panel._active_channel == "A" and panel.btn_mode_a.isChecked()
-    assert _fmt_ms(59_999) == "01:00.0"
+    assert _fmt_ms(59_999) == "00:59.999"
 
 
 def test_text_editor_retains_line_breaks_and_multiselect_during_playback(desktop, tmp_path):
@@ -409,11 +518,15 @@ def test_gain_editor_shows_context_and_validates_interval(desktop):
     panel.reject()
 
 
-def test_background_model_download_has_one_owner_and_defers_shutdown(desktop, monkeypatch):
+@pytest.mark.parametrize("window_fixture", ["desktop", "tray_window"])
+def test_background_model_download_has_one_owner_and_defers_shutdown(request, window_fixture, monkeypatch):
     from threading import Event
     from drama_studio.gui.widgets import model_manager_dialog as models
 
+    desktop = request.getfixturevalue(window_fixture)
     entered, release = Event(), Event()
+    finished = []
+    desktop.shutdownFinished.connect(lambda: finished.append(True))
 
     def fake_download(model, folder, **kwargs):
         kwargs["percent_cb"](35)
@@ -433,11 +546,268 @@ def test_background_model_download_has_one_owner_and_defers_shutdown(desktop, mo
         assert first is not None and not panel.model_dir_button.isEnabled()
         desktop._open_model_manager()
         assert desktop._model_manager is panel and panel.active_download is first
-        assert not desktop.close() and desktop.isVisible()
+        if window_fixture == "tray_window":
+            assert not desktop.close() and not desktop.isVisible()
+            assert first.isRunning() and not first.isInterruptionRequested()
+            desktop.act_exit.trigger()
+            assert desktop._tray.isVisible() and first.isInterruptionRequested()
+        else:
+            assert not desktop.close() and desktop.isVisible()
+        assert not finished
         assert "模型" in desktop.lbl_status.text()
     finally:
         release.set()
         if panel.active_download:
             panel.active_download.wait(5000)
-    _wait_for(lambda: not desktop.isVisible())
+    _wait_for(lambda: finished == [True])
+    assert not desktop.isVisible()
+    assert desktop._tray is None or not desktop._tray.isVisible()
     assert not panel.active_download and panel.model_dir_button.isEnabled()
+
+
+def test_frame_keys_millisecond_slider_and_fine_drag(desktop, tmp_path):
+    result = _result(desktop, tmp_path)
+    panel = desktop.audio_panel
+    slider = panel.seek_slider
+    assert slider.maximum() == 6000
+    slider.setFocus()
+    for rate, frames, expected in (("24/1", 24, 1000), ("30000/1001", 30, 1001)):
+        result.media_info.fps_str = rate
+        desktop._set_frame_rate(result.media_info)
+        panel.seek_to_ms(0)
+        for _ in range(frames):
+            QTest.keyClick(slider, Qt.Key.Key_Right)
+        assert desktop.monitor.position_ms == slider.value() == expected
+        assert desktop.waveform_widget.canvas.playhead_ms == expected
+        for _ in range(frames):
+            QTest.keyClick(slider, Qt.Key.Key_Left)
+        assert slider.value() == 0
+    panel.seek_to_ms(2345)
+    origin = slider.rect().center()
+    QTest.mousePress(slider, Qt.LeftButton, Qt.ShiftModifier, origin)
+    QTest.mouseMove(slider, origin + QPoint(11, 0))
+    QTest.mouseRelease(slider, Qt.LeftButton, Qt.ShiftModifier, origin + QPoint(11, 0))
+    assert slider.value() == desktop.monitor.position_ms == 2356
+    assert panel.lbl_time.text() == "00:02.356 / 00:06.000"
+    QTest.keyClick(slider, Qt.Key.Key_Right, Qt.ShiftModifier)
+    assert slider.value() == 4356
+
+
+def test_move_whole_cue_keeps_duration_characters_and_undo(desktop, tmp_path):
+    from drama_studio.models import CharTimestamp
+
+    result = _result(desktop, tmp_path)
+    result.processed_cues[1].char_timings = [CharTimestamp("第", 1610, 1650)]
+    canvas = desktop.waveform_widget.canvas
+    canvas.set_cues(result.processed_cues)
+    canvas.px_per_sec = 200
+    canvas.view_start_ms = 0
+    y = round(canvas._sub_rect().center().y())
+
+    def drag(ms, dx):
+        point = QPoint(round(canvas._ms_to_x(ms)), y)
+        QTest.mousePress(canvas, Qt.LeftButton, pos=point)
+        QTest.mouseMove(canvas, point + QPoint(dx, 0))
+        QTest.mouseRelease(canvas, Qt.LeftButton, pos=point + QPoint(dx, 0))
+
+    drag(2000, 1)
+    assert desktop.undo_stack.count() == 0
+    drag(2000, 40)
+    moved = result.processed_cues[1]
+    assert (moved.start_ms, moved.end_ms) == (1800, 2900)
+    assert moved.char_timings[0].start_ms == 1810
+    assert canvas.playhead_ms == desktop.monitor.position_ms == 1800
+    desktop.undo_stack.undo()
+    assert result.processed_cues[1].start_ms == 1600
+    desktop.undo_stack.redo()
+    drag(2000, -160)
+    moved = result.processed_cues[1]
+    assert moved.start_ms == 1451 and moved.end_ms == 2551
+    drag(2551, 20)
+    assert result.processed_cues[1].end_ms == 2651
+
+
+def test_modified_review_is_persistent_reversible_and_separate(desktop, tmp_path):
+    from drama_studio.models import AnomalyItem, AnomalySeverity, AnomalyType
+    from drama_studio.queue_session import load_session
+
+    _result(desktop, tmp_path)
+    issues = [AnomalyItem(AnomalyType.LOW_CONFIDENCE, severity, 200, 500, i, "检查")
+              for i, severity in enumerate((AnomalySeverity.INFO, AnomalySeverity.WARNING, AnomalySeverity.ERROR), 1)]
+    panel = desktop.anomaly_log_panel
+    panel.set_anomalies(issues, context="one")
+    panel.btn_modified.click()
+    assert panel._anomalies == issues[1:]
+    tasks, _ = load_session(desktop.store.base_dir, desktop._session_project)
+    assert len(tasks[0].modified_issues) == 1
+    panel.btn_ignore.click()
+    assert panel._anomalies == [issues[-1]]
+    assert not panel.btn_modified.isEnabled()
+    panel.btn_restore.click()
+    assert panel._anomalies == issues[1:]
+    panel.set_anomalies(issues, context="two")
+    assert panel._anomalies == issues
+    panel.set_anomalies(issues, context="one", modified=tasks[0].modified_issues)
+    assert panel._anomalies == issues[1:]
+    panel.btn_history.click()
+    assert panel._anomalies == issues[:1]
+    panel.btn_modified.click()
+    assert panel._anomalies == issues
+    assert not desktop.tasks[0].modified_issues
+
+
+def test_frame_keys_present_adjacent_video_frames_in_popout(desktop, tmp_path):
+    video = tmp_path / "clip.mp4"
+    shutil.copyfile(CLIP, video)
+    task = EpisodeTask("clip", "第01集", str(video))
+    task.media_info = MediaInfo(str(video), video.name, "mp4", 21500, 320, 180, 30, "30/1", "16:9", Orientation.LANDSCAPE)
+    _select(desktop, [task])
+    monitor = desktop.monitor
+    _wait_for(lambda: monitor.sink.videoFrame().isValid())
+    desktop._open_video_preview()
+    dialog = desktop._video_preview
+    dialog.play_button.setFocus()
+    for frame, key in [(1, Qt.Key_Right), (2, Qt.Key_Right), (3, Qt.Key_Right), (2, Qt.Key_Left)]:
+        QTest.keyClick(dialog.play_button, key)
+        _wait_for(lambda frame=frame: round(monitor.sink.videoFrame().startTime() * 30 / 1_000_000) == frame)
+        assert monitor.position_ms == desktop.waveform_widget.canvas.playhead_ms == round(1000 * frame / 30)
+    dialog.close()
+
+
+def test_timeline_point_cut_merge_and_undo(desktop, tmp_path):
+    result = _result(desktop, tmp_path)
+    timeline = desktop.waveform_widget
+    canvas = timeline.canvas
+    canvas.px_per_sec = 200
+    canvas.view_start_ms = 0
+    point = QPoint(round(canvas._ms_to_x(2040)), round(canvas._sub_rect().center().y()))
+    QTest.mouseClick(canvas, Qt.LeftButton, pos=point)
+    assert canvas.playhead_ms == desktop.monitor.position_ms == 2040
+    desktop._on_table_cue_selected(1)
+    assert canvas.playhead_ms == 2040
+    timeline.btn_split.click()
+    cues = result.processed_cues
+    assert [(c.start_ms, c.end_ms) for c in cues[1:3]] == [(1600, 2039), (2040, 2700)]
+    assert canvas.selected_cue_idx == 2
+    assert canvas.playhead_ms == 2040
+    timeline._update_merge_menu()
+    timeline.merge_prev.trigger()
+    assert [c.effective_text for c in result.processed_cues] == [c.raw_text for c in result.raw_cues]
+    assert canvas.selected_cue_idx == 1
+    desktop.undo_stack.undo()
+    assert len(result.processed_cues) == 4
+    desktop.undo_stack.undo()
+    assert len(result.processed_cues) == 3
+    desktop.undo_stack.redo()
+    assert result.processed_cues[2].start_ms == 2040
+    timeline.canvas.set_selected_cue(0)
+    timeline._update_merge_menu()
+    assert not timeline.merge_prev.isEnabled()
+    assert timeline.merge_next.isEnabled()
+
+
+def test_sentence_volume_applies_and_undo_rebuilds_mix(desktop, tmp_path, monkeypatch):
+    from drama_studio.gui.widgets.edit_tools import SentenceVolumeDialog
+    from drama_studio.models import GainRange
+
+    _result(desktop, tmp_path)
+    task = desktop.tasks[0]
+    task.gain_ranges = [GainRange(1600, 2700, 1.5)]
+    desktop.waveform_widget.canvas.set_selected_cue(1)
+    calls = []
+    monkeypatch.setattr(desktop, "_relevel_current_audio",
+                        lambda: calls.append(deepcopy(desktop._current_mix_config().gain_ranges)))
+
+    def adjust(dialog):
+        dialog.up.click()
+        dialog.reset.click()
+        assert dialog.db == 0
+        dialog.down.click()
+        assert dialog.db == -2
+        return dialog.DialogCode.Accepted
+
+    monkeypatch.setattr(SentenceVolumeDialog, "exec", adjust)
+    desktop._adjust_sentence_volume()
+    _wait_for(lambda: len(calls) == 1)
+    assert calls[0] == [GainRange(1600, 2700, 1.5), GainRange(1600, 2700, -2, sentence=True)]
+    desktop.undo_stack.undo()
+    _wait_for(lambda: len(calls) == 2)
+    assert calls[-1] == [GainRange(1600, 2700, 1.5)]
+
+
+def test_single_sentence_option_roundtrip(desktop):
+    from drama_studio.models import SubtitleTemplate
+
+    panel = desktop.template_panel
+    panel.set_template(SubtitleTemplate.preset_english_portrait())
+    assert panel.chk_sentence.isChecked()
+    panel.chk_sentence.click()
+    assert not panel.current_template().single_sentence
+    assert not SubtitleTemplate.from_dict(panel.current_template().to_dict()).single_sentence
+    panel.set_template(SubtitleTemplate.preset_portrait_9_16())
+    assert not panel.chk_sentence.isChecked()
+
+
+def test_ai_control_live_bridge_and_stale_writes(desktop, tmp_path, monkeypatch):
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+    from http.client import HTTPConnection
+    from drama_studio.bridge.ai_client import call
+    from drama_studio.bridge.xiaolu_bridge import XingJiangBridgeServer
+
+    res = _result(desktop, tmp_path)
+    win = desktop
+    monkeypatch.setenv("DRAMA_STUDIO_HOME", str(win.store.base_dir))
+    discovery = win.store.base_dir / "bridge" / "ai-control.json"
+    server = XingJiangBridgeServer(
+        on_handoff=lambda _: None, get_status=lambda: {}, bridge_file=tmp_path / "bridge.json",
+        profile_dir=win.store.base_dir, control=win.control.request,
+    )
+    win._xiaolu_server = server
+    assert server.start() > 0
+    server.enable_control(True)
+    try:
+        conn = HTTPConnection("127.0.0.1", server.port, timeout=2)
+        conn.request("POST", "/api/ai/v1", b"{}", {"Content-Type": "application/json"})
+        assert conn.getresponse().status == 403
+        conn.close()
+        with ThreadPoolExecutor(1) as pool:
+            def send(op, **params):
+                job = pool.submit(call, {"op": op, **params})
+                _wait_for(job.done, 8)
+                return job.result()
+
+            first = send("snapshot", timings=True)
+            assert first["cue_count"] == 3 and first["cues"][1]["text"] == "第二个测试"
+            assert "token" not in json.dumps(first)
+            assert not send("edit", changes=[])["ok"]
+            assert not send("edit", revision=first["revision"], changes=[
+                {"cue": 1, "text": "改动"}, {"cue": 2, "start_ms": 999}
+            ])["ok"]
+            assert res.processed_cues[0].effective_text == "第一个测试"
+            cut = send("split", cue=2, ms=2023, revision=first["revision"])
+            assert cut["ok"] and cut["cue_count"] == 4
+            assert res.processed_cues[2].start_ms == 2023
+            assert send("undo", revision=first["revision"])["error"] == "stale_revision"
+            merged = send("merge", first=2, last=3, revision=cut["revision"])
+            assert merged["ok"] and merged["cue_count"] == 3
+            undone = send("undo", revision=merged["revision"])
+            assert undone["ok"] and undone["cue_count"] == 4
+            done = send("redo", revision=undone["revision"])
+            assert done["ok"] and done["cue_count"] == 3
+            updated = send("edit", revision=done["revision"], changes=[{"cue": 2, "text": "测试正文", "end_ms": 2500}])
+            assert updated["ok"] and res.processed_cues[1].effective_text == "测试正文"
+            assert res.processed_cues[1].end_ms == 2500
+            assert not send("split", cue=2, ms=1601, revision=updated["revision"])["ok"]
+            assert send("seek", ms=1789, revision=updated["revision"])["playhead_ms"] == 1789
+            assert not send("arbitrary_action")["ok"]
+            original = discovery.read_text(encoding="utf8")
+            win.act_ai.setChecked(False)
+            assert not discovery.exists()
+            win.act_ai.setChecked(True)
+            assert discovery.read_text(encoding="utf8") != original
+            assert send("status")["ok"]
+    finally:
+        server.stop()
+        win._xiaolu_server = None
+    assert not discovery.exists()

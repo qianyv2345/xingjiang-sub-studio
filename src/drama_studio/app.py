@@ -12,7 +12,8 @@ from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
 from drama_studio import __brand_name__, __version__
-from drama_studio.config import ConfigStore
+from drama_studio.bridge.xiaolu_bridge import activate_running_studio
+from drama_studio.config import ConfigStore, default_app_data_dir
 from drama_studio.gui.main_window import MainWindow
 from drama_studio.gui.theme import build_studio_qss, resolve_asset_path
 from drama_studio.media.ffmpeg_wrapper import find_ffmpeg_binaries
@@ -83,12 +84,18 @@ def _check_workbench(app: QApplication, win: MainWindow, clip: Path | None) -> N
 def main() -> int:
     configure_runtime_environment()
 
+    if len(sys.argv) > 1 and sys.argv[1] == "--ai":
+        from drama_studio.bridge.ai_client import main as ai_main
+        return ai_main(sys.argv[2:])
+
     if len(sys.argv) > 1 and sys.argv[1] == "--jobs":
         from drama_studio.bridge.jobs import main as jobs_main
         return jobs_main(sys.argv[2:])
 
     smoke_test = "--smoke-test" in sys.argv
     smoke_e2e = "--smoke-e2e" in sys.argv
+    if len(sys.argv) == 1 and activate_running_studio(default_app_data_dir()):
+        return 0
     smoke_tmp_dir = None
     if smoke_test or smoke_e2e:
         import tempfile
@@ -119,6 +126,9 @@ def main() -> int:
     if not (smoke_test or smoke_e2e):
         from drama_studio.diagnostics import install_gui_exception_log
         install_gui_exception_log(win.run_log)
+        app.setQuitOnLastWindowClosed(False)
+        win.shutdownFinished.connect(app.quit, Qt.ConnectionType.QueuedConnection)
+        win.enable_system_tray()
         win.release_checker.start()
     if smoke_test or smoke_e2e:
         clip = Path(sys.argv[sys.argv.index("--preview-file") + 1]) if "--preview-file" in sys.argv else None

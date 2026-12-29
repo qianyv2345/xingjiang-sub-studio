@@ -36,6 +36,8 @@ def save_session(base, project_id, tasks, current):
                 "confirmed_script_path",
                 "qc_status",
                 "source_stamp",
+                "modified_issues",
+                "sentence_mix_pending",
             )
         }
         row.update(

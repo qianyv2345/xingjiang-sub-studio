@@ -24,6 +24,7 @@ class StudioMonitor(QWidget):
     toggleRequested = Signal()
     popoutRequested = Signal()
     originalPosition = Signal(int)
+    clockSampled = Signal(int)
     originalDuration = Signal(int)
     originalPlaying = Signal(bool)
     unavailable = Signal(str)
@@ -34,7 +35,8 @@ class StudioMonitor(QWidget):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAccessibleName("视频预览")
-        self.setToolTip("单击播放或暂停，双击在独立窗口打开")
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.setToolTip("单击播放或暂停，双击独立预览，← / → 逐帧，Shift + ← / → 跳 2 秒")
         self.clock = clock
         self.player = QMediaPlayer(self)
         self.audio = QAudioOutput(self)
@@ -219,8 +221,13 @@ class StudioMonitor(QWidget):
             return
         self.audio.setMuted(self._muted or not self.standalone)
         drift = abs(self.player.position() - self._position)
-        if force or drift > (115 if self._playing else 12):
-            self.player.setPosition(self._position)
+        if force or drift > (80 if self._playing else 1):
+            # Qt may return the preceding picture exactly on a rounded frame
+            # boundary. Seek just inside it without shifting the audio clock.
+            target = self._position
+            if not self._playing and target and target + 1 < self._duration:
+                target += 1
+            self.player.setPosition(target)
         if self._playing:
             self._idle.stop()
             if self.player.playbackState() != _PLAYING:
@@ -232,6 +239,17 @@ class StudioMonitor(QWidget):
     def _frame(self, frame: QVideoFrame):
         if self._releasing or not frame.isValid() or self.player.source() != self._url:
             return
+        # Sample the master clock on presented frames between Qt's coarser
+        # position notifications. Never drive audio from the video decoder.
+        if self._playing and self._ready:
+            if self.standalone:
+                self._video_time(self.player.position())
+            elif self.clock.playbackState() == _PLAYING:
+                position = self.clock.position()
+                if position != self._position:
+                    self._position = position
+                    self._caption_at(position)
+                    self.clockSampled.emit(position)
         # Detach from the decoder before the idle timer releases the media file.
         picture = frame.toImage()
         if not picture.isNull():
@@ -286,6 +304,7 @@ class StudioMonitor(QWidget):
             self.seek(start)
 
     def pause_original(self):
+        self._click.stop()
         if self.standalone:
             self._playing = False
             self._apply_position(force=False)

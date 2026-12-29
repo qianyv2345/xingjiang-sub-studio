@@ -346,6 +346,8 @@ class TemplateSettingsPanel(QWidget):
         self.chk_remove_punct = QCheckBox("自动去除标点")
         self.chk_auto_merge = QCheckBox("合并过短碎句")
         self.chk_auto_split = QCheckBox("拆分超限长句")
+        self.chk_sentence = QCheckBox("每条只留一个句末标点（逗号不算）")
+        self.chk_sentence.setToolTip("句号、问号、感叹号和省略号后另起一条。?! 只显示问号，省略句首省略号。保留小数和常见缩写。")
         self.chk_balance_lines = QCheckBox("平衡双行长度")
         self.chk_smart_split.setToolTip("结合分词/语义边界、词性保护、真实停顿与动态规划全局断句")
         self.chk_remove_punct.setToolTip("去除常规显示标点，智能保留小数点(3.14)、英文撇号(don't/you're)与缩写(Dr./U.S.)")
@@ -357,12 +359,14 @@ class TemplateSettingsPanel(QWidget):
         chk_grid.addWidget(self.chk_auto_merge, 1, 0)
         chk_grid.addWidget(self.chk_auto_split, 1, 1)
         chk_grid.addWidget(self.chk_balance_lines, 2, 0, 1, 2)
+        chk_grid.addWidget(self.chk_sentence, 3, 0, 1, 2)
         for cb in (
             self.chk_smart_split,
             self.chk_remove_punct,
             self.chk_auto_merge,
             self.chk_auto_split,
             self.chk_balance_lines,
+            self.chk_sentence,
         ):
             cb.toggled.connect(self._emit_template_update)
         nlp_card.body().addLayout(chk_grid)
@@ -549,6 +553,7 @@ class TemplateSettingsPanel(QWidget):
 
         self.chk_smart_split.setChecked(tpl.smart_semantic_split)
         self.chk_remove_punct.setChecked(tpl.remove_punctuation)
+        self.chk_sentence.setChecked(tpl.single_sentence)
         self.chk_auto_merge.setChecked(tpl.auto_merge_short)
         self.chk_auto_split.setChecked(tpl.auto_split_long)
         self.chk_balance_lines.setChecked(tpl.balance_two_lines)
@@ -596,6 +601,7 @@ class TemplateSettingsPanel(QWidget):
         else:
             tpl = self.current_template()
             tpl.language = lang
+            tpl.single_sentence = lang == "en"
             tpl.width_mode = "strict" if lang == "en" else "visual"
         self.set_template(tpl, emit_signal=True)
 
@@ -682,6 +688,7 @@ class TemplateSettingsPanel(QWidget):
         t.balance_two_lines = self.chk_balance_lines.isChecked()
         t.smart_semantic_split = self.chk_smart_split.isChecked()
         t.remove_punctuation = self.chk_remove_punct.isChecked()
+        t.single_sentence = self.chk_sentence.isChecked()
         t.auto_merge_short = self.chk_auto_merge.isChecked()
         t.auto_split_long = self.chk_auto_split.isChecked()
         t.width_mode = "strict" if t.language == "en" else (self.combo_width_mode.currentData() or "visual")

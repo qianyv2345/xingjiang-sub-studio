@@ -206,6 +206,12 @@ class SubtitleTemplate:
     auto_split_long: bool = True
     is_builtin: bool = False
 
+    single_sentence: bool | None = None
+
+    def __post_init__(self):
+        if self.single_sentence is None:
+            self.single_sentence = self.language == "en"
+
     def resolve_padding_ms(self, fps: float | None = None) -> tuple[int, int]:
         """Resolve head/tail breathing room into milliseconds (frames mode converts via actual video FPS)."""
         if self.padding_unit == "frames":
@@ -385,6 +391,7 @@ class GainRange:
     end_ms: int
     gain_db: float
     fade_ms: int = 12
+    sentence: bool = False
 
     def __post_init__(self):
         if not (0 <= self.start_ms < self.end_ms and -36 <= self.gain_db <= 24 and 1 <= self.fade_ms <= 500):
@@ -579,6 +586,8 @@ class EpisodeTask:
     confirmed_script_path: str = ""
     qc_status: str = ""
     source_stamp: str = ""
+    modified_issues: list[str] = field(default_factory=list)
+    sentence_mix_pending: bool = False
 
     def resolve_effective_mode(self) -> TaskMode:
         """Determine effective processing mode from user choice or available inputs."""

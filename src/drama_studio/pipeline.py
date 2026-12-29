@@ -636,7 +636,7 @@ def _process_episode(
             "nlp": alignment_cfg.nlp_backend,
             "fps": media_info.fps_str or media_info.fps,
             "qc_threshold": alignment_cfg.low_confidence_threshold,
-            "layout_algo_v": 5,
+            "layout_algo_v": 7,
         }
     )
     layout_cache_path = ep_cache / f"layout_{layout_key}.json"
