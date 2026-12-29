@@ -58,44 +58,39 @@ def _sliding_rms(mono: np.ndarray, sample_rate: int, window_ms: float) -> np.nda
     return np.sqrt(np.maximum(mean_sq, 1e-16))
 
 
-def _interpolate_silence_gain(gain_db: np.ndarray, active_mask: np.ndarray) -> np.ndarray:
-    """Smoothly interpolate gain across silence gaps so room noise / breaths don't pump."""
-    result = gain_db.copy()
-    speech_idx = np.where(active_mask)[0]
-    if len(speech_idx) == 0:
-        return np.zeros_like(gain_db)
+def _smooth(values: np.ndarray, window: int) -> np.ndarray:
+    """Centred smoothing with a finite tail, independent of the length of a pause."""
+    smoothed = uniform_filter1d(values, size=max(1, window), mode="nearest")
+    return uniform_filter1d(smoothed, size=max(1, window // 2), mode="nearest")
 
-    silence_idx = np.where(~active_mask)[0]
-    if len(silence_idx) == 0:
-        return result
 
-    first = int(speech_idx[0])
-    last = int(speech_idx[-1])
-    # Gently taper leading/trailing non-speech towards safe neutral / first speech hold
-    result[:first] = np.clip(gain_db[first], -6.0, 6.0)
-    result[last + 1 :] = np.clip(gain_db[last], -6.0, 6.0)
-
-    diff = np.diff(active_mask.astype(np.int8))
-    gap_starts = np.where(diff == -1)[0] + 1
-    gap_ends = np.where(diff == 1)[0]
-
-    for gs in gap_starts:
-        ge_candidates = gap_ends[gap_ends >= gs]
-        if len(ge_candidates) == 0:
+def _dialogue_windows(vad_mask: np.ndarray, cues: list[SubtitleCue], sample_rate: int) -> np.ndarray:
+    """Keep isolated off-caption sounds and uncertain, unvoiced cues at source level."""
+    if not cues:
+        return vad_mask
+    mask = np.zeros_like(vad_mask)
+    has_valid_timing = False
+    for cue in cues:
+        start = max(0, round(cue.start_ms * sample_rate / 1000))
+        end = min(len(mask), round(cue.end_ms * sample_rate / 1000))
+        if start >= end:
             continue
-        ge = int(ge_candidates[0])
-        if gs > 0 and ge + 1 < len(result):
-            g_left = float(result[gs - 1])
-            g_right = float(result[ge + 1])
-            gap_len = ge - gs + 1
-            # For long pauses (>1.2s), dip slightly in the middle to prevent background noise swelling
-            interp = np.linspace(g_left, g_right, gap_len, dtype=np.float64)
-            if gap_len > 24000:  # >0.5s at 48kHz
-                mid_dip = np.sin(np.linspace(0.0, np.pi, gap_len)) * min(4.0, max(0.0, max(g_left, g_right) * 0.35))
-                interp = interp - mid_dip
-            result[gs : ge + 1] = interp
+        has_valid_timing = True
+        # Low-confidence alignments sometimes land on a nearby sound effect.
+        # Allow a reliable subtitle to rescue a soft line missed by VAD.
+        if cue.confidence >= 0.5 or np.any(vad_mask[start:end]):
+            mask[start:end] = True
+    return mask if has_valid_timing else vad_mask
 
-    return result
+
+def _pause_attenuation(active_mask: np.ndarray, sample_rate: int, pause_db: float) -> np.ndarray:
+    """Fade only inside pauses so a quiet word never inherits the user's pause cut."""
+    # Centred smoothing gives 0.5 at a phrase boundary. Keep the entire
+    # speech side at unity and ease into the cut over the next ~90 ms.
+    quiet = _smooth((~active_mask).astype(np.float32), round(0.120 * sample_rate))
+    fade = np.clip(2.0 * quiet - 1.0, 0.0, 1.0)
+    fade[active_mask] = 0.0
+    return float(np.clip(pause_db, -12.0, 0.0)) * fade**2
 
 
 def _apply_manual_points(
@@ -354,17 +349,7 @@ def process_voice_leveling(
         vad_spans, _, _ = detect_speech_segments(mono, sample_rate)
 
     vad_mask = spans_to_sample_mask(vad_spans, n_samples, sample_rate)
-    active_mask = vad_mask.copy()
-
-    if config.use_subtitle_windows and cues:
-        sub_mask = np.zeros(n_samples, dtype=bool)
-        for cue in cues:
-            s_idx = max(0, int(round(cue.start_ms * sample_rate / 1000.0)))
-            e_idx = min(n_samples, int(round(cue.end_ms * sample_rate / 1000.0)))
-            if e_idx > s_idx:
-                sub_mask[s_idx:e_idx] = True
-        # Include subtitle windows that have vocal energy above noise floor
-        active_mask = vad_mask | sub_mask
+    active_mask = _dialogue_windows(vad_mask, cues or [], sample_rate) if config.use_subtitle_windows else vad_mask
 
     speech_ratio = float(np.mean(vad_mask)) if n_samples > 0 else 0.0
 
@@ -386,6 +371,14 @@ def process_voice_leveling(
         speech_median_db = float(np.median(frame_db))
 
     estimated_snr = max(0.0, speech_median_db - silence_median_db)
+    # A long caption can also cover room tone. Estimate a soft floor from
+    # quiet frames only when there is enough background to measure it.
+    gate_floor = config.noise_gate_db
+    if np.count_nonzero(~vad_mask) >= sample_rate // 5:
+        gate_floor = max(gate_floor, min(noise_floor_db + 3.0, silence_median_db + 1.0))
+    mask_for_lufs = vad_mask & active_mask
+    if not np.any(mask_for_lufs):
+        mask_for_lufs = active_mask & (frame_db > gate_floor)
 
     # Check risks (BGM/SFX mixed in, or heavily over-compressed source)
     risk_messages: list[str] = []
@@ -412,7 +405,7 @@ def process_voice_leveling(
         if bgm_risk:
             risk_messages.append("检测到混音风险，已跳过可选降噪与人声增强。")
         else:
-            cleaned = enhance_voice(cleaned, sample_rate, vad_mask, denoise=config.denoise, presence=config.voice_presence)
+            cleaned = enhance_voice(cleaned, sample_rate, mask_for_lufs, denoise=config.denoise, presence=config.voice_presence)
             mono = cleaned if cleaned.ndim == 1 else cleaned.mean(axis=1)
 
     # 4. Multi-scale vocal loudness envelope (phrase + syllable micro-envelope)
@@ -422,7 +415,7 @@ def process_voice_leveling(
     local_db = 20.0 * np.log10(np.maximum(local_rms, 1e-8))
 
     # Calibrate initial speech target RMS from target LUFS (typical speech K-weight offset ~ -1.5 dB)
-    speech_lufs_before = measure_speech_gated_lufs(cleaned, sample_rate, vad_mask if np.any(vad_mask) else active_mask)
+    speech_lufs_before = measure_speech_gated_lufs(cleaned, sample_rate, mask_for_lufs)
     if np.any(vad_mask):
         lufs_to_rms_offset = speech_median_db - speech_lufs_before if speech_lufs_before > -65 else -1.5
         lufs_to_rms_offset = float(np.clip(lufs_to_rms_offset, -4.0, 4.0))
@@ -444,23 +437,17 @@ def process_voice_leveling(
     extra_catch = np.clip(large_dev * 0.08, 0.0, 0.45)
     desired_gain_db = (1.0 - extra_catch) * desired_gain_db + extra_catch * raw_delta_db
 
-    # Noise gate protection: smoothly taper boost when local level sits near noise floor
-    gate_floor = max(config.noise_gate_db, silence_median_db + 2.0 if bgm_risk else config.noise_gate_db)
-    snr_above_gate = np.clip((local_db - gate_floor) / 8.0, 0.0, 1.0)
-    desired_gain_db = np.where(desired_gain_db > 0.0, desired_gain_db * snr_above_gate, desired_gain_db)
-
-    # Clamp gain envelope bounds
+    # Smooth the contribution of dialogue, not a line between the usually
+    # high gain values at the two quiet edges of a pause. The same weights
+    # must apply to the second-pass trim or it raises the entire noise bed.
+    if bgm_risk:
+        gate_floor = max(gate_floor, silence_median_db + 2.0)
+    speech_weight = np.clip((frame_db - gate_floor) / 8.0, 0.0, 1.0)
+    speech_weight[~active_mask] = 0.0
+    smooth_samples = round(sample_rate * config.smooth_window_ms / 1000.0)
     desired_gain_db = np.clip(desired_gain_db, -config.max_cut_db, config.max_boost_db)
-
-    # Smoothly interpolate across non-speech segments & apply bidirectional smoothing
-    gain_db = _interpolate_silence_gain(desired_gain_db, active_mask)
-    smooth_samples = max(1, int(round(sample_rate * config.smooth_window_ms / 1000.0)))
-    gain_db = uniform_filter1d(gain_db, size=smooth_samples, mode="nearest")
-    gain_db = uniform_filter1d(gain_db, size=max(1, smooth_samples // 2), mode="nearest")
-
-    # Apply manual user local gain adjustments
-    if config.manual_points:
-        gain_db = _apply_manual_points(gain_db, sample_rate, config.manual_points)
+    gain_db = _smooth(desired_gain_db * speech_weight, smooth_samples)
+    speech_weight = np.clip(_smooth(speech_weight, smooth_samples), 0.0, 1.0)
 
     gain_linear = 10.0 ** (gain_db / 20.0)
     leveled = cleaned * (gain_linear if channels == 1 else gain_linear[:, np.newaxis])
@@ -477,17 +464,21 @@ def process_voice_leveling(
     )
 
     # 6. Second-pass speech-gated EBU R128 precision trim
-    mask_for_lufs = vad_mask if np.any(vad_mask) else active_mask
     post_speech_lufs = measure_speech_gated_lufs(leveled, sample_rate, mask_for_lufs)
-    trim_db = 0.0
     if post_speech_lufs > -60.0 and np.any(mask_for_lufs):
-        trim_db = float(np.clip(config.target_lufs - post_speech_lufs, -5.0, 5.0))
-        leveled = leveled * (10.0 ** (trim_db / 20.0))
-        gain_db = gain_db + trim_db
+        trim_db = np.clip(config.target_lufs - post_speech_lufs, -5.0, 5.0) * speech_weight
+        limited = np.clip(gain_db + trim_db, -config.max_cut_db * speech_weight, config.max_boost_db * speech_weight)
+        linear = 10.0 ** ((limited - gain_db) / 20.0)
+        leveled *= linear if channels == 1 else linear[:, None]
+        gain_db = limited
 
-    if config.output_gain_db or config.gain_ranges:
+    # Explicit edits are relative to the finished automatic mix, including in gaps.
+    if config.pause_gain_db or config.output_gain_db or config.gain_ranges or config.manual_points:
         from drama_studio.audio.edits import range_gain_db
         edit = range_gain_db(n_samples, sample_rate, config.gain_ranges) + config.output_gain_db
+        if config.pause_gain_db and np.any(active_mask):
+            edit += _pause_attenuation(active_mask, sample_rate, config.pause_gain_db)
+        edit = _apply_manual_points(edit, sample_rate, config.manual_points)
         linear = 10.0 ** (edit / 20)
         leveled *= linear if channels == 1 else linear[:, None]
         gain_db += edit

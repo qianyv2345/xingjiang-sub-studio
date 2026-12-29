@@ -355,6 +355,24 @@ class AudioPanel(QWidget):
         self.btn_strong.clicked.connect(lambda: self._apply_preset("strong"))
 
         settings.addWidget(mode_track)
+        pauses = QHBoxLayout()
+        pauses.setSpacing(9)
+        pauses.addWidget(label("对白间隙"))
+        self.spin_pause_gain = QDoubleSpinBox()
+        self.spin_pause_gain.setAccessibleName("对白间隙增益")
+        self.spin_pause_gain.setRange(-12.0, 0.0)
+        self.spin_pause_gain.setDecimals(1)
+        self.spin_pause_gain.setSuffix(" dB")
+        self.spin_pause_gain.setMinimumWidth(100)
+        self.spin_pause_gain.setToolTip(
+            "0 dB 不自动抬高对白间的环境声。可从 −3 dB 开始降低，点击「重新均衡本集」后试听。"
+            "间隙中的音效也会一起降低。"
+        )
+        self.spin_pause_gain.valueChanged.connect(self._on_param_edited)
+        pauses.addWidget(self.spin_pause_gain)
+        pauses.addWidget(label("0 dB 不提升，负值压低环境声"))
+        pauses.addStretch()
+        settings.addLayout(pauses)
         options = QHBoxLayout()
         options.setSpacing(8)
         self.btn_adv_toggle = button("高级参数", "sliders")
@@ -408,7 +426,8 @@ class AudioPanel(QWidget):
         self.chk_presence = QCheckBox("人声清晰度增强")
         for box in (self.chk_denoise, self.chk_presence):
             box.toggled.connect(self._on_param_edited)
-        self.chk_sub_win = QCheckBox("结合字幕时间窗保护轻声气口")
+        self.chk_sub_win = QCheckBox("按字幕时间识别对白间隙")
+        self.chk_sub_win.setToolTip("字幕齐全时推荐开启。若有漏句或时间明显错位，关闭后仅用语音检测判断。")
 
         for w in (
             self.spin_global_gain,
@@ -456,7 +475,7 @@ class AudioPanel(QWidget):
         settings.addWidget(self.kpi_container)
         self.btn_kpi_toggle.toggled.connect(self.kpi_container.setVisible)
         settings.addWidget(rule())
-        tip = label("用画面下方的 A / B 按钮对比原声与均衡效果。双击增益曲线可添加手动节点。")
+        tip = label("调整参数或打开旧版工程后，点「重新均衡本集」，再用 A / B 对比试听。双击波形可添加音量点。")
         tip.setWordWrap(True)
         settings.addWidget(tip)
         settings.addStretch()
@@ -506,6 +525,7 @@ class AudioPanel(QWidget):
         self.btn_strong.setChecked(cfg.mode == "strong")
 
         self.spin_global_gain.setValue(cfg.output_gain_db)
+        self.spin_pause_gain.setValue(cfg.pause_gain_db)
         self.chk_denoise.setChecked(cfg.denoise)
         self.chk_presence.setChecked(cfg.voice_presence)
         self.spin_target_lufs.setValue(cfg.target_lufs)
@@ -523,12 +543,14 @@ class AudioPanel(QWidget):
         pts = deepcopy(self._cfg.manual_points)
         new_cfg = AudioLevelingConfig.from_mode(mode)  # type: ignore[arg-type]
         new_cfg.manual_points = pts
+        new_cfg.pause_gain_db = self._cfg.pause_gain_db
         self.set_config(new_cfg, emit_signal=True)
 
     def _on_param_edited(self) -> None:
         if self._loading:
             return
         self._cfg.output_gain_db = self.spin_global_gain.value()
+        self._cfg.pause_gain_db = self.spin_pause_gain.value()
         self._cfg.denoise = self.chk_denoise.isChecked()
         self._cfg.voice_presence = self.chk_presence.isChecked()
         self._cfg.target_lufs = self.spin_target_lufs.value()

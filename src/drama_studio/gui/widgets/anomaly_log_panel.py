@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import json
 
-from PySide6.QtCore import QSignalBlocker, Qt, Signal
+from PySide6.QtCore import QEvent, QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QBoxLayout,
     QHBoxLayout,
     QHeaderView,
     QPlainTextEdit,
     QLineEdit,
+    QSizePolicy,
     QTabWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -23,6 +25,38 @@ from drama_studio.gui.theme import get_palette
 from drama_studio.gui.widgets.studio_controls import button, icon, label, rule
 from drama_studio.models import AnomalyItem, AnomalySeverity
 from drama_studio.nlp.srt_io import format_srt_time
+
+
+class _IssueActions(QWidget):
+    """Wrap the two groups when a count, restored action or splitter changes their fit."""
+
+    def __init__(self, recheck, restore, history, modified, ignore):
+        super().__init__()
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.bar = QBoxLayout(QBoxLayout.Direction.LeftToRight, self)
+        self.bar.setContentsMargins(10, 6, 10, 8)
+        self.bar.setSpacing(3)
+        self.tools = QHBoxLayout()
+        self.tools.setSpacing(3)
+        self.tools.addWidget(recheck)
+        self.tools.addWidget(restore)
+        self.tools.addStretch()
+        self.actions = QHBoxLayout()
+        self.actions.setSpacing(3)
+        self.actions.addStretch()
+        self.actions.addWidget(history)
+        self.actions.addWidget(modified)
+        self.actions.addWidget(ignore)
+        self.bar.addLayout(self.tools)
+        self.bar.addLayout(self.actions)
+
+    def event(self, event):
+        if event.type() in (QEvent.Type.Resize, QEvent.Type.LayoutRequest):
+            available = self.bar.contentsRect().width()
+            needed = self.tools.minimumSize().width() + self.bar.spacing() + self.actions.minimumSize().width()
+            direction = QBoxLayout.Direction
+            self.bar.setDirection(direction.TopToBottom if needed > available else direction.LeftToRight)
+        return super().event(event)
 
 
 class AnomalyAndLogPanel(QWidget):
@@ -93,27 +127,20 @@ class AnomalyAndLogPanel(QWidget):
         self.detail.setReadOnly(True)
         a_lay.addWidget(self.detail)
         a_lay.addWidget(rule())
-        bar = QHBoxLayout()
-        bar.setContentsMargins(10, 6, 10, 8)
-        bar.setSpacing(3)
         self.btn_recheck = button("重新检查", "refresh", "按当前字幕和音轨重新检查", style="Slim", size=15)
         self.btn_recheck.clicked.connect(self.recheckRequested.emit)
         self.btn_modified = button("已修改", "check", "标记本条已修改，保留质检记录，严重问题需重新检查", style="Slim")
         self.btn_modified.clicked.connect(self.toggle_modified)
-        self.btn_history = button("", "visible", "查看本集标记为已修改的提示", size=14)
+        self.btn_history = button("查看已修改", "visible", "查看本集标记为已修改的提示", size=14)
         self.btn_history.setCheckable(True)
         self.btn_history.clicked.connect(lambda: self.set_anomalies(self._all_items))
         self.btn_ignore = button("忽略这条", "hidden", "隐藏提示，严重问题不能忽略", size=14)
         self.btn_ignore.clicked.connect(self.ignore_current)
         self.btn_restore = button("恢复显示", "visible", "恢复本集已忽略的提示", size=14)
         self.btn_restore.clicked.connect(self.restore_ignored)
-        bar.addWidget(self.btn_recheck)
-        bar.addStretch()
-        bar.addWidget(self.btn_history)
-        bar.addWidget(self.btn_modified)
-        bar.addWidget(self.btn_ignore)
-        bar.addWidget(self.btn_restore)
-        a_lay.addLayout(bar)
+        a_lay.addWidget(_IssueActions(
+            self.btn_recheck, self.btn_restore, self.btn_history, self.btn_modified, self.btn_ignore,
+        ))
 
         self.log_page = QWidget()
         self.log_page.setObjectName("TransparentContainer")
@@ -193,7 +220,10 @@ class AnomalyAndLogPanel(QWidget):
         history = self.btn_history.isChecked()
         self.btn_history.setVisible(bool(done))
         self.btn_history.setText(f"返回待处理 {len(pending)}" if history else f"查看已修改 {len(done)}")
+        self.btn_history.setAccessibleName(self.btn_history.text())
+        self.btn_history.setToolTip("返回待处理的提示" if history else "查看本集标记为已修改的提示")
         self.btn_modified.setText("撤销标记" if history else "已修改")
+        self.btn_modified.setAccessibleName(self.btn_modified.text())
         self.btn_modified.setToolTip("恢复为待处理" if history else "标记本条已修改，保留质检记录，严重问题需重新检查")
         self.btn_ignore.setVisible(not history)
         self.empty.setText(f"待处理已清空，已修改 {len(done)} 条" if done else "暂时没有检查提示")

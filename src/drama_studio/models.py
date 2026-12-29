@@ -419,6 +419,7 @@ class AudioLevelingConfig:
     output_gain_db: float = 0.0
     denoise: bool = False
     voice_presence: bool = False
+    pause_gain_db: float = 0.0
 
     @classmethod
     def from_mode(cls, mode: Literal["light", "standard", "strong"]) -> AudioLevelingConfig:

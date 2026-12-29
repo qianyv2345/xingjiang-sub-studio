@@ -426,7 +426,6 @@ class MainWindow(QMainWindow):
         self.anomaly_log_panel.btn_open_logs.clicked.connect(self._open_run_log)
         tabs = QTabWidget()
         tabs.setObjectName("ReviewTabs")
-        tabs.setDocumentMode(True)
         tabs.tabBar().setExpanding(False)
         self.script_review = ScriptReviewPanel(tabs)
         self.script_review.hide()

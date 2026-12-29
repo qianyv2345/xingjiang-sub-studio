@@ -673,7 +673,7 @@ def _process_episode(
     # ---- Stage 3C: Voice Loudness Leveling (48kHz) ----
     t3_lvl = time.perf_counter()
     cues_win_hash = (
-        stable_param_hash([(c.start_ms, c.end_ms) for c in align_res.cues])
+        stable_param_hash([(c.start_ms, c.end_ms, c.confidence) for c in align_res.cues])
         if audio_cfg.use_subtitle_windows
         else "no_cues"
     )

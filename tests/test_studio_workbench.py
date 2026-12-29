@@ -656,6 +656,78 @@ def test_modified_review_is_persistent_reversible_and_separate(desktop, tmp_path
     assert not desktop.tasks[0].modified_issues
 
 
+def test_review_counts_fit_and_actions_wrap_in_narrow_inspector(desktop, tmp_path):
+    from drama_studio.models import AnomalyItem, AnomalySeverity, AnomalyType
+
+    _result(desktop, tmp_path)
+    desktop.inspector.select("review")
+    panel = desktop.anomaly_log_panel
+    desktop.center_bottom_tabs.setCurrentWidget(panel.anom_page)
+    issues = [AnomalyItem(AnomalyType.TOO_SHORT, AnomalySeverity.INFO, 20, 100, i, "提示")
+              for i in range(1, 137)]
+    panel.set_anomalies(issues, context="one")
+    keys = [panel._key(a)[1] for a in issues[:12]]
+    panel.set_anomalies(issues, modified=keys)
+    panel.btn_ignore.click()
+
+    def check_fit(width):
+        desktop.inspector.setFixedWidth(width)
+        for _ in range(4):
+            QApplication.processEvents()
+        bar = panel.btn_history.parentWidget()
+        buttons = [panel.btn_recheck, panel.btn_history, panel.btn_modified, panel.btn_ignore, panel.btn_restore]
+        rects = []
+        for button in buttons:
+            if button.isVisible():
+                assert button.width() >= button.sizeHint().width()
+                assert bar.rect().contains(button.geometry())
+                assert not any(r.intersects(button.geometry()) for r in rects)
+                rects.append(button.geometry())
+        assert panel.btn_history.isVisible()
+        assert panel.btn_history.accessibleName() == panel.btn_history.text()
+
+    for mode in ("pink", "dark", "light"):
+        desktop.apply_theme(mode, save=False)
+        check_fit(405)
+        assert panel.btn_history.text() == "查看已修改 12"
+        assert panel.btn_recheck.geometry().bottom() < panel.btn_history.y()
+        check_fit(700)
+        assert abs(panel.btn_recheck.geometry().center().y() - panel.btn_history.geometry().center().y()) <= 1
+        panel.btn_history.click()
+        check_fit(405)
+        assert panel.btn_history.text() == "返回待处理 123"
+        assert panel.btn_modified.text() == "撤销标记"
+        panel.btn_history.click()
+
+
+def test_relayout_action_centred_in_tab_header_and_pause_setting_saved(desktop, tmp_path):
+    _result(desktop, tmp_path)
+    desktop.inspector.select("template")
+    panel = desktop.template_panel
+    button = panel.btn_relayout
+    for width in (405, 700):
+        desktop.inspector.setFixedWidth(width)
+        for idx in (0, 1):
+            panel.tabs.setCurrentIndex(idx)
+            QApplication.processEvents()
+            centre = button.mapTo(panel.tabs, button.rect().center())
+            tab_bar = panel.tabs.tabBar()
+            assert not panel.tabs.documentMode()
+            assert abs(centre.y() - tab_bar.geometry().center().y()) <= 2
+            assert button.width() >= button.sizeHint().width()
+            assert button.mapTo(panel.tabs, QPoint()).x() > tab_bar.tabRect(1).right()
+            assert button.mapTo(panel.tabs, button.rect().topRight()).x() < panel.tabs.width() - 4
+    desktop.inspector.select("audio")
+    audio = desktop.audio_panel
+    assert audio.spin_pause_gain.isVisible() and audio.spin_pause_gain.value() == 0
+    audio.spin_pause_gain.setValue(-3)
+    audio.btn_light.click()
+    assert desktop._current_mix_config().pause_gain_db == -3
+    desktop._save_project_settings()
+    saved = ConfigStore(desktop.store.base_dir).get_active_project()
+    assert saved.audio_config.pause_gain_db == -3
+
+
 def test_frame_keys_present_adjacent_video_frames_in_popout(desktop, tmp_path):
     video = tmp_path / "clip.mp4"
     shutil.copyfile(CLIP, video)

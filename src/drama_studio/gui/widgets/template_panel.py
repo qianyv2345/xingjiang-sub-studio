@@ -193,11 +193,15 @@ class TemplateSettingsPanel(QWidget):
 
         self.tabs = QTabWidget()
         self.tabs.setObjectName("ReviewTabs")
-        self.tabs.setDocumentMode(True)
+        # Document mode paints a stepped native baseline behind the corner action.
         self.tabs.tabBar().setExpanding(False)
         self.btn_relayout = button("重排本集", "refresh", "按当前规则对本集重新断句",
                                    style="Link", tone="accent", size=15)
-        self.tabs.setCornerWidget(self.btn_relayout, Qt.Corner.TopRightCorner)
+        corner = QWidget()
+        corner_row = QHBoxLayout(corner)
+        corner_row.setContentsMargins(0, 3, 9, 3)
+        corner_row.addWidget(self.btn_relayout)
+        self.tabs.setCornerWidget(corner, Qt.Corner.TopRightCorner)
         outer.addWidget(self.tabs, 1)
 
         # ---- Tab 1: Basic Presets & Core Layout Controls ----
