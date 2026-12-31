@@ -172,6 +172,10 @@ def project_script_timeline(
         if row.get("observed_offsets"):
             lo, hi = row["observed_offsets"]
             row.update(start_ms=observed[lo].start_ms, end_ms=observed[hi - 1].end_ms)
+            if stage:
+                # The review may happen after a restart or cache eviction.
+                row["observed_ms"] = [[ct.start_ms, ct.end_ms] for ct in observed[lo:hi]]
+                row["estimated_timing"] = any(ct.interpolated for ct in observed[lo:hi])
             next(extras).update(start_ms=row["start_ms"], end_ms=row["end_ms"])
             continue
         offset = min(row["offset"], len(chars) - 1)

@@ -47,7 +47,7 @@ def bind_review_timeline(
         return
     text = "".join(cues[i].effective_text[j] for i, j in positions)
     for row in report["differences"]:
-        if row.get("observed_offsets"):
+        if row.get("observed_offsets") or row.get("action") == "captioned":
             # A line outside the script must stay attached to the recording.
             row["cue_index"] = min(
                 cues, key=lambda c: _distance(c, row["start_ms"])
@@ -125,6 +125,23 @@ def sync_review_issues(report: dict, issues: list[AnomalyItem]) -> None:
     if report.get("text_policy") != "strict":
         return
     report["review_count"] = len(pending_checks(report))
+    extra_rows = {
+        (r["start_ms"], r["end_ms"]): r for r in report.get("differences", [])
+        if r.get("observed_offsets")
+    }
+    for issue in issues:
+        if issue.anomaly_type != AnomalyType.SCRIPT_EXTRA_AUDIO:
+            continue
+        extra = extra_rows.get((issue.start_ms, issue.end_ms))
+        if not extra:
+            continue
+        if extra.get("action") == "captioned":
+            issue.message = f"已补字幕 · 「{extra['caption_text'][:42]}」"
+            issue.suggestion = "按试听核对的文字补入，原始识别保留在文稿对照中。"
+        else:
+            tag = "实录多说" if extra.get("action") == "extra" else "疑似多说"
+            issue.message = f"{tag} · 「{extra['asr_text'][:42]}」"
+            issue.suggestion = "请试听原声。弹幕配音或漏句可用「补成字幕」，重复声和音效可跳过。"
     rows = [r for r in report.get("differences", []) if r.get("needs_confirmation")]
     missing = [
         item for item in issues if item.anomaly_type == AnomalyType.SCRIPT_MISSING_LINE

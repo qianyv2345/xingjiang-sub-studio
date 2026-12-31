@@ -1030,9 +1030,19 @@ def enforce_sentence_breaks(cues: list[SubtitleCue], template: SubtitleTemplate)
     return output
 
 
-def verify_text_integrity(original_cues: list[SubtitleCue], processed_cues: list[SubtitleCue]) -> tuple[bool, str]:
+def verify_text_integrity(
+    original_cues: list[SubtitleCue], processed_cues: list[SubtitleCue], *, additions=()
+) -> tuple[bool, str]:
     """Verify that semantic segmentation and punctuation removal did not drop, duplicate, or alter any spoken text."""
     orig_seq = extract_canonical_spoken_sequence(" ".join(c.raw_text for c in original_cues))
+    # Replay separate, explicit review decisions in the order they were made.
+    # Never use the editable timeline as its own reference or alter the source.
+    for addition in additions:
+        at = addition["position"]
+        text = extract_canonical_spoken_sequence(addition["text"])
+        if not text or not 0 <= at <= len(orig_seq):
+            return False, "补字幕记录无效，请核对分集文稿。"
+        orig_seq = orig_seq[:at] + text + orig_seq[at:]
     proc_seq = extract_canonical_spoken_sequence(" ".join(c.effective_text for c in processed_cues))
     if orig_seq == proc_seq:
         return True, ""

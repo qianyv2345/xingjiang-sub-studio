@@ -19,20 +19,20 @@ class ReplaceCuesCommand(QUndoCommand):
         before_cues: list[SubtitleCue],
         after_cues: list[SubtitleCue],
         apply_fn: Callable[[list[SubtitleCue]], None],
+        *,
+        undo_fn: Callable[[list[SubtitleCue]], None] | None = None,
     ) -> None:
         super().__init__(description)
         self.before_cues = deepcopy(before_cues)
         self.after_cues = deepcopy(after_cues)
         self.apply_fn = apply_fn
-        self._first = True
+        self.undo_fn = undo_fn or apply_fn
 
     def redo(self) -> None:
-        if self._first:
-            self._first = False
         self.apply_fn(deepcopy(self.after_cues))
 
     def undo(self) -> None:
-        self.apply_fn(deepcopy(self.before_cues))
+        self.undo_fn(deepcopy(self.before_cues))
 
 
 class ReplaceManualGainCommand(QUndoCommand):

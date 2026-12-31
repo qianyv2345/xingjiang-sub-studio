@@ -314,6 +314,7 @@ def save_script_match_cache(path: Path, res: ScriptMatchResult) -> None:
         "differences": [{**row, "confirmed": False} if "confirmed" in row else row for row in res.differences],
         "timing_cues": None if res.timing_cues is None else [_cue_to_dict(c) for c in res.timing_cues],
         "script_anchors": res.script_anchors,
+        "comment_checks": res.comment_checks,
     }
     payload["checksum"] = stable_param_hash(payload)
     atomic_write_json(path, payload)
@@ -363,6 +364,7 @@ def load_script_match_cache(path: Path) -> ScriptMatchResult | None:
             differences=list(d.get("differences", [])),
             timing_cues=None if d.get("timing_cues") is None else [_cue_from_dict(c) for c in d["timing_cues"]],
             script_anchors=[int(i) for i in d.get("script_anchors", [])],
+            comment_checks=[(int(a), int(b), str(text)) for a, b, text in d.get("comment_checks", [])],
         )
     except Exception:
         return None

@@ -170,7 +170,9 @@ def export_episode_outputs(
     report = result.script_match_report
     if report.get("text_policy") == "strict":
         sync_review_issues(report, result.anomalies)
-        intact, reason = verify_text_integrity(result.raw_cues, result.processed_cues)
+        intact, reason = verify_text_integrity(
+            result.raw_cues, result.processed_cues, additions=report.get("caption_additions", ())
+        )
         if not intact:
             result.text_integrity_ok = False
             result.delivery_qc = {"status": "blocked", "issues": [

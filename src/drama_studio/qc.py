@@ -211,7 +211,15 @@ def workbench_issues(result):
     """Show file checks alongside cue/model findings without duplicating report entries."""
     from drama_studio.models import AnomalyItem, AnomalySeverity, AnomalyType
 
-    rows = list(result.anomalies)
+    report = getattr(result, "script_match_report", {}) or {}
+    covered = {
+        (r["start_ms"], r["end_ms"])
+        for r in report.get("differences", ())
+        if r.get("action") == "captioned"
+    }
+    rows = [a for a in result.anomalies if not (
+        a.anomaly_type == AnomalyType.SCRIPT_EXTRA_AUDIO and (a.start_ms, a.end_ms) in covered
+    )]
     for item in result.delivery_qc.get("issues", []):
         if item["level"] != "block" and item["code"] != "srt_spacing":
             continue

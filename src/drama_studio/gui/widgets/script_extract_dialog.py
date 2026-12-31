@@ -235,8 +235,11 @@ class ScriptExtractDialog(QDialog):
 
         options = QHBoxLayout()
         self.voice_boxes = {}
-        for key, text in (("narration", "旁白"), ("inner", "内心独白 / OS"), ("offscreen", "电话 / 画外音")):
+        for key, text in (("narration", "旁白"), ("inner", "内心独白 / OS"), ("offscreen", "电话 / 画外音"),
+                          ("danmu", "有声弹幕")):
             box = QCheckBox(text)
+            if key == "danmu":
+                box.setToolTip("提取并配对时保留弹幕候选。文稿匹配时只给原声中对得上的弹幕出字。单独导出文稿仍为纯对白。")
             box.setChecked(key not in self.proj.excluded_script_voices)
             box.toggled.connect(self._on_options_changed)
             self.voice_boxes[key] = box
@@ -555,7 +558,11 @@ class ScriptExtractDialog(QDialog):
         if ep_obj is None:
             self.preview_edit.clear()
             return
-        self.preview_edit.setPlainText(ep_obj.markdown_text)
+        self.preview_edit.setPlainText(ep_obj.matching_text)
+        if ep_obj.comments:
+            self.lbl_count.setText(f"本集 {len(ep_obj.comments)} 条弹幕候选  ·  配对后按原声出字，单独导出仅含对白")
+        else:
+            self.lbl_count.setText(self.lbl_count.toolTip())
         self._show_notice(ep)
 
     def _open_review(self):
@@ -597,7 +604,7 @@ class ScriptExtractDialog(QDialog):
                 self.lbl_warnings.setText("源剧本已经更新，正在重新解析。请核对新预览后导出。")
                 self.lbl_warnings.show()
                 return
-            written = export_extracted_episodes(self._last_result, out_dir)
+            written = export_extracted_episodes(self._last_result, out_dir, for_matching=bind_to_tasks)
         except Exception as exc:
             QMessageBox.warning(self, "导出失败", str(exc))
             return

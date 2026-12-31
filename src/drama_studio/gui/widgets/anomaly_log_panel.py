@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 
 from drama_studio.gui.theme import get_palette
 from drama_studio.gui.widgets.studio_controls import button, icon, label, rule
-from drama_studio.models import AnomalyItem, AnomalySeverity
+from drama_studio.models import AnomalyItem, AnomalySeverity, AnomalyType
 from drama_studio.nlp.srt_io import format_srt_time
 
 
@@ -65,6 +65,7 @@ class AnomalyAndLogPanel(QWidget):
     anomalyClicked = Signal(int, object)
     anomaliesCountChanged = Signal(int)
     recheckRequested = Signal()
+    captionRequested = Signal(object)
     modifiedChanged = Signal(list)
 
     def __init__(self, parent: QWidget | None = None, *, embedded: bool = False) -> None:
@@ -77,6 +78,7 @@ class AnomalyAndLogPanel(QWidget):
         self._ignored = set()
         self._modified: set[str] = set()
         self._all_items = []
+        self._allow_captions = False
         self._build_ui()
 
     def set_theme(self, mode: str) -> None:
@@ -125,7 +127,13 @@ class AnomalyAndLogPanel(QWidget):
         self.detail.setAccessibleName("选中提示的原因与处理建议")
         self.detail.setFixedHeight(71)
         self.detail.setReadOnly(True)
-        a_lay.addWidget(self.detail)
+        detail_row = QHBoxLayout()
+        detail_row.addWidget(self.detail, 1)
+        self.btn_caption = button("补成字幕", "edit", "试听并补入文稿外的有声弹幕或漏句", style="Slim", size=15)
+        self.btn_caption.clicked.connect(self._request_caption)
+        self.btn_caption.hide()
+        detail_row.addWidget(self.btn_caption)
+        a_lay.addLayout(detail_row)
         a_lay.addWidget(rule())
         self.btn_recheck = button("重新检查", "refresh", "按当前字幕和音轨重新检查", style="Slim", size=15)
         self.btn_recheck.clicked.connect(self.recheckRequested.emit)
@@ -277,8 +285,21 @@ class AnomalyAndLogPanel(QWidget):
                 self.table.selectRow(min(len(anomalies) - 1, max(0, current_key)))
         self._show_detail(self.table.currentRow())
 
+    def set_caption_mode(self, enabled: bool):
+        self._allow_captions = enabled
+        self._show_detail(self.table.currentRow())
+
+    def _request_caption(self):
+        i = self.table.currentRow()
+        if self._allow_captions and 0 <= i < len(self._anomalies):
+            self.captionRequested.emit(self._anomalies[i])
+
     def _show_detail(self, row: int, *_args):
         item = self._anomalies[row] if 0 <= row < len(self._anomalies) else None
+        self.btn_caption.setVisible(bool(
+            self._allow_captions and item and not self.btn_history.isChecked()
+            and item.anomaly_type in {AnomalyType.UNCOVERED_SPEECH, AnomalyType.SCRIPT_EXTRA_AUDIO}
+        ))
         self.btn_modified.setEnabled(bool(item and item.severity != AnomalySeverity.ERROR))
         self.btn_ignore.setEnabled(bool(item and item.severity != AnomalySeverity.ERROR))
         self.detail.setPlainText("\n".join(filter(None, (item.message, item.suggestion))) if item else "")

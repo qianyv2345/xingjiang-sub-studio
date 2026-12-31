@@ -134,7 +134,7 @@ class EpisodeSetup(QWidget):
             )
         elif current == TaskMode.SCRIPT_MATCH:
             self.help.setText(
-                "按分集文稿出字。原声只定时间，多说会被标注，缺音或调序时请先确认。"
+                "按文稿出字并匹配有声弹幕。多说可试听补入，缺音或调序时请先确认。"
                 if strict
                 else "当前保留实录增删，并按文稿校正同音和近音字。"
             )

@@ -78,7 +78,10 @@ from drama_studio.gui.theme import (
 )
 from drama_studio.gui.undo_commands import ReplaceCuesCommand, ReplaceManualGainCommand
 from drama_studio.gui.widgets.anomaly_log_panel import AnomalyAndLogPanel
+from drama_studio.gui.widgets.extra_caption_dialog import ExtraCaptionDialog
 from drama_studio.gui.widgets.script_review_panel import ScriptReviewPanel
+from drama_studio.nlp.extra_captions import apply_caption_decision, row_for_gap
+from drama_studio.nlp.spoken_comments import legacy_comment_draft
 from drama_studio.nlp.transcript_review import (
     bind_review_timeline, confirmation_status, pending_checks, replace_review_word, sync_review_issues,
 )
@@ -422,6 +425,7 @@ class MainWindow(QMainWindow):
         self.anomaly_log_panel.setParent(self)
         self.anomaly_log_panel.hide()
         self.anomaly_log_panel.recheckRequested.connect(self._recheck_current)
+        self.anomaly_log_panel.captionRequested.connect(self._caption_issue)
         self.anomaly_log_panel.modifiedChanged.connect(self._save_modified_issues)
         self.anomaly_log_panel.btn_open_logs.clicked.connect(self._open_run_log)
         tabs = QTabWidget()
@@ -435,6 +439,7 @@ class MainWindow(QMainWindow):
         self.script_review.editRequested.connect(self._edit_review_cue)
         self.script_review.wordingRequested.connect(self._apply_review_word)
         self.script_review.confirmationRequested.connect(self._confirm_script_line)
+        self.script_review.captionRequested.connect(self._caption_extra)
         self.script_review.exportRequested.connect(self._reexport_current)
         tabs.addTab(self.subtitle_editor, "字幕  0")
         tabs.addTab(self.anomaly_log_panel.anom_page, "异常  0")
@@ -1222,7 +1227,7 @@ class MainWindow(QMainWindow):
                     return
                 res = extract_script_episodes(saved, language=proj.script_extract_lang or "auto", episodes={ep},
                                               review_dir=self.store.project_scripts_dir(proj.project_id), excluded_voices=proj.excluded_script_voices)
-                written = export_extracted_episodes(res, self.store.project_episodes_dir(proj.project_id))
+                written = export_extracted_episodes(res, self.store.project_episodes_dir(proj.project_id), for_matching=True)
                 if ep in written:
                     task.script_path = str(written[ep])
                     task.confirmed_script_path = ""
@@ -1280,7 +1285,7 @@ class MainWindow(QMainWindow):
         answer = QMessageBox.question(
             self, "整批切换到文稿匹配",
             f"对全部 {len(self.tasks)} 集严格按分集文稿出字，用原声定时间。"
-            f"多说只标注，缺音或调序等你确认。{note}\n\n"
+            f"有声弹幕按原声匹配，其他多说可试听补入。缺音或调序等你确认。{note}\n\n"
             "保留已绑定的 SRT 和原有精修记录。切换后点击「开始处理」运行整批。",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
@@ -1749,6 +1754,8 @@ class MainWindow(QMainWindow):
                       f" · {len(res.anomalies)} 项提示 · 命中 {len(res.cache_hits)} 项缓存")
             if report.get("text_policy") == "strict":
                 detail += f"\n严格按分集文稿出字 · 疑似多说 {report.get('extra_audio_count', 0)} 处"
+                if report.get("spoken_comments"):
+                    detail += f" · 已匹配有声弹幕 {len(report['spoken_comments'])} 条"
             if not metadata:
                 metadata = f"{len(res.processed_cues)} 条字幕"
             if task.status == "done":
@@ -1840,6 +1847,11 @@ class MainWindow(QMainWindow):
             self.script_review.locate_current()
 
     def _show_script_review(self, report: dict, *, activate: bool = True) -> None:
+        result = self.results.get(self.current_task_id)
+        self.anomaly_log_panel.set_caption_mode(bool(
+            result and result.processed_wav_path and report.get("text_policy") == "strict"
+            and result.delivery_qc.get("status") != "preview"
+        ))
         self.waveform_widget.canvas.set_review(report)
         tabs = self.center_bottom_tabs
         index = tabs.indexOf(self.script_review)
@@ -1851,13 +1863,12 @@ class MainWindow(QMainWindow):
         if index < 0:
             index = tabs.addTab(self.script_review, "")
         waiting = len(pending_checks(report))
-        result = self.results.get(self.current_task_id)
         can_export = bool(result and result.processed_wav_path and result.delivery_qc.get("status") == "pending")
         title = f"文稿对照 · 待确认 {waiting}" if waiting else f"文稿对照 ({len(report['differences'])})"
         if not waiting and report.get("text_policy") == "strict" and report.get("extra_audio_count"):
             title = f"文稿对照 · 多说 {report['extra_audio_count']}"
         tabs.setTabText(index, title)
-        tabs.setTabToolTip(index, "单击定位，双击试听。文稿有缺音或调序时，请逐句确认。")
+        tabs.setTabToolTip(index, "单击定位，双击试听。多说可以补成字幕，缺音或调序请逐句确认。")
         preview = bool(result and not result.processed_wav_path)
         focus = activate and bool(waiting or tabs.currentWidget() is self.script_review)
         self.script_review.set_report(report, can_export=can_export, preview=preview, locate=focus)
@@ -1890,6 +1901,67 @@ class MainWindow(QMainWindow):
         self._select_workspace("review")
         self.center_bottom_tabs.setCurrentWidget(self.subtitle_editor)
         self._on_anomaly_clicked(start_ms, cue_index)
+
+    def _caption_issue(self, issue) -> None:
+        result = self.results.get(self.current_task_id)
+        if result and any(a is issue for a in result.anomalies):
+            self._caption_extra(row_for_gap(result, issue))
+
+    def _comment_draft(self, result, row) -> list[dict]:
+        """Use the local master copy for pre-1.2.7 dialogue-only projects."""
+        project = self.store.get_active_project()
+        if (not row.get("observed_offsets") or not project.master_script_saved_path
+                or project.master_script_library or "danmu" in project.excluded_script_voices
+                or result.script_match_report.get("spoken_comments")):
+            return []
+        number = extract_episode_number(Path(result.media_info.path).stem)
+        if number is None:
+            return []
+        try:
+            script = extract_script_episodes(
+                project.master_script_saved_path, episodes={number}, language=project.script_extract_lang,
+                review_dir=self.store.project_scripts_dir(project.project_id),
+                excluded_voices=project.excluded_script_voices,
+            )
+            if number in script.episodes and number not in script.ambiguous_episodes:
+                return legacy_comment_draft(result, row, script.episodes[number])
+        except Exception as exc:
+            self.anomaly_log_panel.append_log(f"弹幕文稿对照不可用，保留识别原文 · {exc}")
+        return []
+
+    def _caption_extra(self, row) -> None:
+        tid = self.current_task_id
+        result = self.results.get(tid)
+        if not row or not result or self._batch is not None or not result.processed_wav_path:
+            return
+        if self._relayout_source or self._relevel_source or not self._edit_source_matches(tid):
+            self.lbl_status.setText("请等当前处理完成，并确认素材没有变化后再补字幕。")
+            return
+        before = deepcopy(result.processed_cues)
+        template = self.template_panel.current_template()
+        try:
+            dialog = ExtraCaptionDialog(result, row, template, self, draft=self._comment_draft(result, row))
+        except ValueError as exc:
+            QMessageBox.information(self, "补成字幕", str(exc))
+            return
+        dialog.previewRequested.connect(self.audio_panel.play_interval)
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted or not dialog.addition:
+                return
+            if (self.current_task_id != tid or self.results.get(tid) is not result
+                    or before != result.processed_cues or self._batch is not None
+                    or not self._edit_source_matches(tid) or template != self.template_panel.current_template()):
+                self.lbl_status.setText("核对期间字幕、模板或素材已更新，请重新选择。")
+                return
+            i = dialog.gap.index
+            after = before[:i] + dialog.captions + before[i:]
+            self._on_cues_edited("补成字幕", before, after, caption=(row, dialog.addition))
+            if row.get("action") == "captioned":
+                self._edit_review_cue(dialog.captions[0].start_ms, i + 1)
+                self.lbl_status.setText(f"已补入 {len(dialog.captions)} 条字幕，可撤销。请重新导出本集。")
+        finally:
+            self.audio_panel.pause_preview()
+            dialog.deleteLater()
 
     def _apply_review_word(self, row: dict, use_script: bool) -> None:
         result = self.results.get(self.current_task_id)
@@ -1935,21 +2007,28 @@ class MainWindow(QMainWindow):
         self.anomaly_log_panel.set_anomalies(workbench_issues(res), context=self.current_task_id)
         self.lbl_status.setText(f"已按当前字幕和音轨重新检查，共 {len(res.anomalies)} 项提示。")
 
-    def _on_cues_edited(self, description: str, before: list[SubtitleCue], after: list[SubtitleCue]) -> None:
+    def _on_cues_edited(
+        self, description: str, before: list[SubtitleCue], after: list[SubtitleCue], *, caption=None
+    ) -> None:
         if self.current_task_id not in self.results:
             return
         tid = self.current_task_id
         previous = self.results[tid]
         report = getattr(previous, "script_match_report", {})
         strict = report.get("text_policy") == "strict"
-        if strict and previous.text_integrity_ok and not verify_text_integrity(previous.raw_cues, after)[0]:
+        authorized = list(report.get("caption_additions", ()))
+        if caption:
+            authorized.append(caption[1])
+        if strict and previous.text_integrity_ok and not verify_text_integrity(
+            previous.raw_cues, after, additions=authorized
+        )[0]:
             self.subtitle_editor.set_data(previous.processed_cues, self.template_panel.current_template())
             self.lbl_status.setText("严格模式保留文稿原字和顺序。要修改台词，请修订分集文稿后重新处理。")
             return
         check_source_order = not previous.text_integrity_ok or strict
         order_issues = [a for a in previous.anomalies if a.anomaly_type == AnomalyType.TEXT_MISMATCH]
 
-        def _apply(cues_snapshot: list[SubtitleCue]) -> None:
+        def _apply(cues_snapshot: list[SubtitleCue], *, undo=False) -> None:
 
             res = self.results.get(tid)
             if res is None:
@@ -1957,6 +2036,8 @@ class MainWindow(QMainWindow):
             tpl = self.template_panel.current_template()
             if res is not previous:
                 return
+            if caption:
+                apply_caption_decision(report, *caption, undo=undo)
             cleaned = normalize_cues_for_resolve(deepcopy(cues_snapshot), min_gap_ms=1, preserve_order=strict)
             res.processed_cues = cleaned
             audio_16k = self._get_cached_16k(res.extracted_wav_path)
@@ -1969,7 +2050,9 @@ class MainWindow(QMainWindow):
             )
             audio_anom = self._preserve_pipeline_issues(res.anomalies)
             if check_source_order:
-                res.text_integrity_ok, _ = verify_text_integrity(res.raw_cues, cleaned)
+                res.text_integrity_ok, _ = verify_text_integrity(
+                    res.raw_cues, cleaned, additions=report.get("caption_additions", ())
+                )
                 audio_anom = [a for a in audio_anom if a.anomaly_type != AnomalyType.TEXT_MISMATCH]
                 if not res.text_integrity_ok:
                     audio_anom.extend(order_issues)
@@ -1980,7 +2063,7 @@ class MainWindow(QMainWindow):
                 res.delivery_qc = confirmation_status(report)
             self._sync_edited_result(tid)
             if tid == self.current_task_id:
-                if report:
+                if report or caption:
                     self._show_script_review(report, activate=False)
                 self.subtitle_editor.set_data(cleaned, tpl)
                 self.center_bottom_tabs.setTabText(0, f"字幕  {len(cleaned)}")
@@ -1994,7 +2077,7 @@ class MainWindow(QMainWindow):
                 self.waveform_widget.canvas.update()
                 self.anomaly_log_panel.set_anomalies(workbench_issues(res), context=self.current_task_id)
 
-        cmd = ReplaceCuesCommand(description, before, after, _apply)
+        cmd = ReplaceCuesCommand(description, before, after, _apply, undo_fn=lambda cues: _apply(cues, undo=True))
         cmd.task_id = tid
         self.undo_stack.push(cmd)
 
@@ -2277,6 +2360,9 @@ class MainWindow(QMainWindow):
             if res.delivery_qc.get("status") == "blocked":
                 QMessageBox.warning(self, "交付检查未通过", "请在异常列表中查看具体位置，修复后重新导出。")
                 return
+            # An earlier batch may still say this episode was waiting for review.
+            self._batch_summary = ""
+            self.lbl_status.setText(f"{res.episode_label} 已重新导出，共 {len(res.processed_cues)} 条字幕。")
             self._maybe_push_outputs_to_xiaolu([self.current_task_id], direct_exported=exported)
             files_list = "\n".join(f"• {k.upper()}: {v}" for k, v in exported.items())
             QMessageBox.information(self, "导出成功", f"已导出达芬奇可用文件：\n\n{files_list}")

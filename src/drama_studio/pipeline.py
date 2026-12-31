@@ -69,6 +69,7 @@ from drama_studio.nlp.script_io import parse_dialogue_script
 from drama_studio.nlp.script_matcher import ScriptMatchResult, match_asr_to_script
 from drama_studio.nlp.transcript_review import bind_review_timeline
 from drama_studio.nlp.script_timing import letters, script_first_match
+from drama_studio.nlp.spoken_comments import match_spoken_comments, review_comment_laughs
 from drama_studio.media.inputs import check_episode_inputs, source_stamp
 from drama_studio.media.pairing import extract_episode_number
 from drama_studio.nlp.segmenter import verify_text_integrity
@@ -344,6 +345,7 @@ def _process_episode(
     asr_model_used = ""
     asr_segments: list[ASRSegment] = []
     script_match_res: ScriptMatchResult | None = None
+    spoken_comments = []
     stage2_anomalies: list[AnomalyItem] = []
     detected_lang = req_lang if req_lang in {"zh", "en"} else "zh"
     source_key = ""
@@ -425,12 +427,59 @@ def _process_episode(
             sm_key = stable_param_hash({
                 "asr_key": asr_key, "transcript": transcript_hash, "script_hash": script_hash,
                 "threshold": alignment_cfg.min_script_match_confidence, "episode": script_episode,
-                "language": req_lang, "parser_version": PARSER_VERSION, "algo_v": 15,
+                "language": req_lang, "parser_version": PARSER_VERSION, "algo_v": 16,
                 "wording": alignment_cfg.script_text_policy,
             })
             sm_cache_path = ep_cache / f"script_match_{sm_key}.json"
             force_sm = force_recompute and stage_action in {"full", "script_match_only"}
             cached_sm = None if force_sm else load_script_match_cache(sm_cache_path)
+
+            review_failed = False
+
+            def _listen(windows: list[tuple[int, int]]) -> dict[tuple[int, int], str]:
+                nonlocal review_failed
+                _p(0.415, f"局部复听 {len(windows)} 处疑似漏字或重叠对白…")
+                try:
+                    return review_speech_windows(
+                        audio_16k, vad_spans, windows,
+                        cache_dir=cache_dir, model_id=resolved_asr_id, device=alignment_cfg.device,
+                        language=script_doc.language,
+                        enhance_quiet_speech=alignment_cfg.enhance_quiet_speech_for_asr,
+                        allow_vram_downgrade=alignment_cfg.allow_vram_auto_downgrade,
+                        progress_cb=lambda f, m: _p(0.415 + 0.03 * f, f"局部复听 · {m}"),
+                    )
+                except InterruptedError:
+                    raise
+                except Exception as exc:
+                    review_failed = True
+                    _p(0.445, f"局部复听失败，保留初次识别结果 · {exc}")
+                    stage2_anomalies.append(AnomalyItem(
+                        AnomalyType.LOW_CONFIDENCE, AnomalySeverity.WARNING, 0, duration_ms, None,
+                        "局部复听未完成，保留初次识别结果。", f"请核对文稿差异或重试。{exc}",
+                    ))
+                    return {}
+
+            can_review = resolved_asr_id.startswith("qwen3_asr_") and asr_model_used.startswith("Qwen3-ASR")
+
+            match_segments = asr_segments
+            comment_checks = []
+            if strict_script and script_doc.comments:
+                base_doc = script_doc
+                script_doc, spoken_comments = match_spoken_comments(base_doc, asr_segments)
+                if can_review and spoken_comments:
+                    if cached_sm is not None:
+                        # Only replay evidence belonging to this ASR, source file and model.
+                        checked = {(a, b): text for a, b, text in cached_sm.comment_checks}
+                        match_segments, comment_checks = review_comment_laughs(
+                            asr_segments, spoken_comments, lambda _: checked
+                        )
+                    else:
+                        match_segments, comment_checks = review_comment_laughs(asr_segments, spoken_comments, _listen)
+                    if match_segments is not asr_segments:
+                        script_doc, spoken_comments = match_spoken_comments(base_doc, match_segments)
+                _p(0.41, f"按原声匹配到 {len(spoken_comments)} / {len(base_doc.comments)} 条有声弹幕")
+                if not script_doc.turns:
+                    raise ValueError("仅有弹幕候选，未匹配到足够的原声。请核对音轨或使用纯视频识别。")
 
             if cached_sm is not None and (
                 cached_sm.total_asr_segments != len(asr_segments) or not cached_sm.cues
@@ -449,37 +498,12 @@ def _process_episode(
                 _p(0.42, "命中阶段缓存：复用 ASR-文稿匹配结果")
             else:
                 _p(0.41, "阶段 2/3 · 解析剧本文稿并执行局部序列匹配...")
-                review_failed = False
-
-                def _listen(windows: list[tuple[int, int]]) -> dict[tuple[int, int], str]:
-                    nonlocal review_failed
-                    _p(0.415, f"局部复听 {len(windows)} 处疑似漏字或重叠对白…")
-                    try:
-                        return review_speech_windows(
-                            audio_16k, vad_spans, windows,
-                            cache_dir=cache_dir, model_id=resolved_asr_id, device=alignment_cfg.device,
-                            language=script_doc.language,
-                            enhance_quiet_speech=alignment_cfg.enhance_quiet_speech_for_asr,
-                            allow_vram_downgrade=alignment_cfg.allow_vram_auto_downgrade,
-                            progress_cb=lambda f, m: _p(0.415 + 0.03 * f, f"局部复听 · {m}"),
-                        )
-                    except InterruptedError:
-                        raise
-                    except Exception as exc:
-                        review_failed = True
-                        _p(0.445, f"局部复听失败，保留初次识别结果 · {exc}")
-                        stage2_anomalies.append(AnomalyItem(
-                            AnomalyType.LOW_CONFIDENCE, AnomalySeverity.WARNING, 0, duration_ms, None,
-                            "局部复听未完成，保留初次识别结果。", f"请核对文稿差异或重试。{exc}",
-                        ))
-                        return {}
-
-                can_review = resolved_asr_id.startswith("qwen3_asr_") and asr_model_used.startswith("Qwen3-ASR")
                 if strict_script:
                     script_match_res = script_first_match(
-                        asr_segments, script_doc, duration_ms, listen=_listen if can_review else None,
+                        match_segments, script_doc, duration_ms, listen=_listen if can_review else None,
                         min_confidence=alignment_cfg.min_script_match_confidence,
                     )
+                    script_match_res.comment_checks = comment_checks
                     project_script_timeline(script_match_res, duration_ms)
                 else:
                     script_match_res = match_asr_to_script(
@@ -525,6 +549,8 @@ def _process_episode(
     )
 
     match_report = script_match_res.to_report_dict() if script_match_res else {}
+    if spoken_comments:
+        match_report["spoken_comments"] = spoken_comments
     # Early exit if user requested ASR-only or Script-Match-only inspection
     if stage_action in {"asr_only", "script_match_only"}:
         preview_cues = deepcopy(raw_cues)

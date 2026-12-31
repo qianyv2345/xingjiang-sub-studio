@@ -412,6 +412,108 @@ def test_waveform_marker_finds_extra_between_cues_without_editing_script(desktop
     assert not canvas.manual_points
 
 
+def test_review_caption_preview_cancel_undo_and_approved_export(desktop, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QDialog
+
+    from drama_studio.exporters.exporter import export_episode_outputs
+    from drama_studio.gui.widgets.extra_caption_dialog import ExtraCaptionDialog
+    from drama_studio.models import AnomalyItem, AnomalySeverity, AnomalyType, ExportConfig
+    from drama_studio.nlp.srt_io import load_srt
+
+    result = _result(desktop, tmp_path)
+    extra = dict(
+        action="extra", line_number=3, line_text="最后一句", before="第二个测试", after="最后一句",
+        start_ms=2750, end_ms=2950, asr_text="走呀", script_text="", offset=9, observed_offsets=[9, 11],
+        cue_index=2, applied=False, needs_confirmation=False,
+    )
+    item = AnomalyItem(AnomalyType.SCRIPT_EXTRA_AUDIO, AnomalySeverity.INFO, 2750, 2950, 2, "实录多说")
+    result.anomalies = [item]
+    result.script_match_report = dict(text_policy="strict", differences=[extra], extra_audio_count=1)
+    original = deepcopy(result.raw_cues)
+    desktop._display_pipeline_result(result)
+    desktop._open_review_marker(extra)
+    panel = desktop.script_review
+    assert panel.caption.isVisible() and panel.caption.isEnabled()
+    monkeypatch.setattr(ExtraCaptionDialog, "exec", lambda self: QDialog.DialogCode.Rejected)
+    panel.caption.click()
+    assert result.processed_cues == original and not desktop.undo_stack.canUndo()
+    seen = []
+
+    def accept(self):
+        self.wording.setPlainText("走啊")
+        self._accept_preview()
+        seen.append(self.preview.toPlainText())
+        return self.result()
+
+    monkeypatch.setattr(ExtraCaptionDialog, "exec", accept)
+    desktop.center_bottom_tabs.setCurrentWidget(desktop.anomaly_log_panel.anom_page)
+    assert desktop.anomaly_log_panel.btn_caption.isVisible()
+    desktop.anomaly_log_panel.btn_caption.click()
+    assert len(seen) == 1 and "走啊" in seen[0]
+    assert result.raw_cues == original and result.processed_cues[2].effective_text == "走啊"
+    assert not desktop.waveform_widget.canvas.review_markers
+    assert result.text_integrity_ok and result.delivery_qc["status"] == "pending"
+    assert extra["action"] == "captioned"
+    desktop.undo_stack.undo()
+    assert [c.effective_text for c in result.processed_cues] == [c.effective_text for c in original]
+    assert desktop.waveform_widget.canvas.review_markers == [extra]
+    assert extra["action"] == "extra" and "caption_additions" not in result.script_match_report
+    desktop.undo_stack.redo()
+    assert len(result.processed_cues) == 4 and result.text_integrity_ok
+    altered = deepcopy(result.processed_cues)
+    altered[1].display_text = "偷偷改词"
+    desktop._on_cues_edited("改词", result.processed_cues, altered)
+    assert result.processed_cues[1].effective_text == original[1].effective_text
+    saved = export_episode_outputs(result, ExportConfig(output_dir=str(tmp_path / "out"), export_wav=False))
+    assert load_srt(saved["srt"])[2].effective_text == "走啊"
+
+
+def test_uncovered_gap_with_no_asr_can_be_captioned_from_anomalies(desktop, tmp_path, monkeypatch):
+    from drama_studio.gui.widgets.extra_caption_dialog import ExtraCaptionDialog
+    from drama_studio.models import AnomalyItem, AnomalySeverity, AnomalyType
+
+    result = _result(desktop, tmp_path)
+    item = AnomalyItem(AnomalyType.UNCOVERED_SPEECH, AnomalySeverity.WARNING, 4950, 5860, None, "未覆盖")
+    result.anomalies = [item]
+    result.vad_spans_ms = [(4950, 5860)]
+    result.script_match_report = {"text_policy": "strict", "differences": []}
+    desktop._display_pipeline_result(result)
+    desktop.center_bottom_tabs.setCurrentWidget(desktop.anomaly_log_panel.anom_page)
+    assert desktop.anomaly_log_panel.btn_caption.isVisible()
+    assert desktop.center_bottom_tabs.indexOf(desktop.script_review) < 0
+
+    def fill(dialog):
+        assert not dialog.apply.isEnabled() and not dialog.wording.toPlainText()
+        dialog.wording.setPlainText("好厉害啊")
+        dialog._accept_preview()
+        return dialog.result()
+
+    monkeypatch.setattr(ExtraCaptionDialog, "exec", fill)
+    desktop.anomaly_log_panel.btn_caption.click()
+    assert [c.effective_text for c in result.processed_cues][-1] == "好厉害啊"
+    assert result.text_integrity_ok and desktop.center_bottom_tabs.indexOf(desktop.script_review) >= 0
+    assert result.script_match_report["extra_audio_count"] == 0
+    desktop.undo_stack.undo()
+    assert len(result.processed_cues) == 3 and result.script_match_report["differences"] == []
+    assert desktop.center_bottom_tabs.indexOf(desktop.script_review) < 0
+    desktop.undo_stack.redo()
+    assert result.text_integrity_ok and len(result.processed_cues) == 4
+
+
+def test_readonly_queue_review_hides_timeline_only_actions(desktop):
+    from drama_studio.gui.widgets.script_review_panel import ScriptReviewPanel
+
+    panel = ScriptReviewPanel(desktop, editable_timeline=False)
+    panel.set_report({"text_policy": "strict", "differences": [
+        dict(action="extra", line_number=1, line_text="", asr_text="突然说话", before="", after="",
+             start_ms=500, end_ms=2200, script_text="", applied=False)
+    ]})
+    panel.resize(650, 300)
+    panel.show()
+    QApplication.processEvents()
+    assert panel.caption.isHidden() and panel.edit.isHidden() and panel.play.isEnabled()
+
+
 def test_retry_does_not_leave_unrelated_episode_without_audio(desktop, tmp_path):
     result = _result(desktop, tmp_path)
     task = EpisodeTask("two", "第02集", str(tmp_path / "two.mp4"))

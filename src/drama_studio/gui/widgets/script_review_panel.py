@@ -27,6 +27,7 @@ _LABELS = {
     "uncertain": "整集待核",
     "extra": "实录多说",
     "possible_extra": "疑似多说",
+    "captioned": "已补字幕",
     "missing": "未听清",
     "different": "异词待核",
 }
@@ -38,10 +39,12 @@ class ScriptReviewPanel(QWidget):
     editRequested = Signal(int, object)
     wordingRequested = Signal(object, bool)
     confirmationRequested = Signal(object)
+    captionRequested = Signal(object)
     exportRequested = Signal()
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, editable_timeline: bool = True):
         super().__init__(parent)
+        self._editable_timeline = editable_timeline
         self._rows = []
         self._visible = []
         self._strict = False
@@ -66,9 +69,7 @@ class ScriptReviewPanel(QWidget):
         self.policy = make_label("按文稿出字", "TinyLabel")
         bar.addWidget(self.policy)
         layout.addLayout(bar)
-        self.only_extra.setToolTip(
-            "只看实录多出的词句。可定位试听，正式字幕始终按文稿。"
-        )
+        self.only_extra.setToolTip("只看尚未补入的实录内容。请试听核对弹幕配音、临场加词或重复声。")
         self.only_review.toggled.connect(
             lambda checked: self._filter_changed(self.only_extra, checked)
         )
@@ -79,6 +80,9 @@ class ScriptReviewPanel(QWidget):
         self.use_script = button("采用文稿", style="Slim")
         self.use_asr = button("采用识别", style="Slim")
         self.edit = button("去校对", "edit", "定位到字幕并调整时间", style="Slim", size=15)
+        self.caption = button("补成字幕", "check", "试听后改字、预览断句并补入空隙，可撤销",
+                              style="PrimaryButton", tone="white", size=15)
+        self.caption.clicked.connect(lambda: self.captionRequested.emit(self._current()))
         self.confirm = button("确认此句", "check", style="PrimaryButton", tone="white", size=15)
         self.confirm.setToolTip(
             "确认保留文稿原句并接受当前时间。也可以先去校对调整时间。"
@@ -124,6 +128,7 @@ class ScriptReviewPanel(QWidget):
         side.setContentsMargins(13, 8, 13, 8)
         side.setSpacing(5)
         self.context = make_label("", "ReviewContext")
+        self.context.setTextFormat(Qt.TextFormat.PlainText)
         self.context.setWordWrap(True)
         self.context.setMaximumHeight(46)
         self.context.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -138,7 +143,7 @@ class ScriptReviewPanel(QWidget):
         actions.addWidget(self.play)
         actions.addWidget(self.edit)
         actions.addStretch()
-        for item in (self.use_script, self.use_asr, self.confirm, self.export):
+        for item in (self.use_script, self.use_asr, self.confirm, self.caption, self.export):
             actions.addWidget(item)
         side.addLayout(actions)
         layout.addWidget(self.details)
@@ -150,6 +155,22 @@ class ScriptReviewPanel(QWidget):
             self.table.setColumnHidden(4, self.width() < 720)
             self.policy.setVisible(self.width() >= 475 and self._strict)
             self.edit.setText("校对" if self.width() < 450 else "去校对")
+            self._compact_actions()
+            self._fit_context()
+
+    def _fit_context(self):
+        metrics = self.context.fontMetrics()
+        self.context.setMaximumHeight(max(46, 2 * metrics.lineSpacing() + 4))
+        self.context.setText(metrics.elidedText(
+            " ".join(self.context.toolTip().splitlines()), Qt.TextElideMode.ElideMiddle,
+            int(max(180, self.width() - 36) * 1.75),
+        ))
+
+    def _compact_actions(self):
+        compact = self.width() < 455 and not self.caption.isHidden()
+        self.play.setText("试听" if compact else "试听原声")
+        self.export.setText("导出" if compact else "导出本集")
+        self.edit.setVisible(self._editable_timeline and (not compact or self.export.isHidden()))
 
     def _clear_filters(self):
         with QSignalBlocker(self.only_review), QSignalBlocker(self.only_extra):
@@ -224,7 +245,7 @@ class ScriptReviewPanel(QWidget):
         clock_font = QFont("Consolas")
         clock_font.setPixelSize(12)
         for i, r in enumerate(self._visible):
-            heard, script = r["asr_text"], r["script_text"]
+            heard, script = r["asr_text"], r.get("caption_text") or r["script_text"]
             context = f"{r['before']}〔{heard or '…'}〕{r['after']}"
             tip = f"识别　{heard or '未识别'}\n文稿　{script or '未收录'}\n{context}"
             if r.get("retry_text"):
@@ -239,9 +260,11 @@ class ScriptReviewPanel(QWidget):
                 tip += f"\n第 {r['line_number']} 句　{r['line_text']}"
                 if r["action"] in {"extra", "possible_extra"}:
                     context = f"{r['before']}〔+〕{r['after']}"
-                    tip += "\n仅标注，不加入正式字幕。"
+                    tip += "\n尚未加入字幕。如为有声弹幕或漏句，可在工作台试听后补入。"
                     if r.get("uncertainty"):
                         tip += "\n" + r["uncertainty"]
+                elif r["action"] == "captioned":
+                    context = "已按核对文字补入，源文稿未变"
                 else:
                     context = r["line_text"]
             timestamp = format_srt_time(r["start_ms"]).replace(",", ".")[:-1]
@@ -259,7 +282,7 @@ class ScriptReviewPanel(QWidget):
                     item.setForeground(QColor(pal.muted))
                     item.setFont(clock_font)
                 elif col == 1:
-                    color = pal.ok_text if r.get("confirmed") else (
+                    color = pal.ok_text if r.get("confirmed") or r["action"] == "captioned" else (
                         pal.warn_text if r.get("needs_confirmation") else pal.accent
                         if r["action"] in {"extra", "possible_extra"} else pal.muted)
                     item.setForeground(QColor(color))
@@ -301,6 +324,11 @@ class ScriptReviewPanel(QWidget):
         row = self._current()
         self.play.setEnabled(bool(row))
         self.edit.setEnabled(bool(row))
+        self.caption.setVisible(bool(
+            self._editable_timeline and self._strict and row and row["action"] in {"extra", "possible_extra"}
+        ))
+        self.caption.setEnabled(not self._preview)
+        self._compact_actions()
         self.confirm.setVisible(bool(self._strict and row and row.get("needs_confirmation")))
         self.confirm.setEnabled(not self._preview)
         confirmed = bool(row and row.get("confirmed"))
@@ -327,7 +355,11 @@ class ScriptReviewPanel(QWidget):
         if extra:
             heard = row.get("asr_text") or "…"
             text = f"{row['before']}〔{heard}〕{row['after']}"
-            hint = "括号内是疑似多说的内容，仅供试听，不写入正式字幕。"
+            hint = ("尚未出字。弹幕配音或漏句可试听后补入，重复声和音效可跳过。"
+                    if self._editable_timeline else "此处可试听。需要补字幕时，请在工作台打开该集。")
+        elif row["action"] == "captioned":
+            text = row["caption_text"]
+            hint = "已加入本集字幕，保留源文稿。可在校对中微调时间。"
         else:
             text = row.get("line_text") or f"{row['before']}〔{row['script_text']}〕{row['after']}"
             if row.get("line_number"):
@@ -340,8 +372,8 @@ class ScriptReviewPanel(QWidget):
                 hint = "保留分集文稿的文字和顺序，识别只用于定时。"
             else:
                 hint = "可选择采用文稿或识别结果，修改后可撤销。"
-        self.context.setText(text)
         self.context.setToolTip(text)
+        self._fit_context()
         self.hint.setText("仅识别预览。请先完整处理，再确认时间。" if self._preview else hint)
 
     def _selected(self, *_):

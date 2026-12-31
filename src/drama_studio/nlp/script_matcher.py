@@ -69,10 +69,12 @@ class ScriptMatchResult:
     # Only script-first results have a distinct acoustic input and output text.
     timing_cues: list[SubtitleCue] | None = None
     script_anchors: list[int] = field(default_factory=list)
+    comment_checks: list[tuple[int, int, str]] = field(default_factory=list)
 
     def to_report_dict(self) -> dict[str, Any]:
         return {
             "text_policy": "strict" if self.timing_cues is not None else "balanced",
+            **({"comment_checks": self.comment_checks} if self.comment_checks else {}),
             "overall_confidence": round(self.overall_confidence, 4),
             "matched_segments": self.matched_count,
             "total_asr_segments": self.total_asr_segments,

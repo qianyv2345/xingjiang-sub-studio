@@ -8,7 +8,7 @@ import sqlite3
 
 from drama_studio.nlp.script_review import ExtractedEpisode, Passage
 
-PARSER_VERSION = 6
+PARSER_VERSION = 7
 
 
 class ReviewStore:

@@ -1,5 +1,11 @@
-星酱声幕 v1.2.0：Windows x64 轻量安装包
+星酱声幕 v1.2.7 · Windows x64 轻量安装包
 
-请完整解压到新的可写目录，不要覆盖旧版。需要 64 位 Python 3.12 和 Windows Python Launcher（py）。首次双击 Install.cmd，在本目录创建独立环境，并联网安装依赖；成功后双击 Start.cmd 启动。安装依赖可能需要较多磁盘空间。
+1. 安装 64 位 Python 3.12 和 Windows Python Launcher（py）。
+2. 将 ZIP 完整解压到新的可写目录，保留旧版。首次双击 Install.cmd，在本目录创建独立环境并联网安装依赖。请预留足够的磁盘空间。
+3. 安装成功后双击 Start.cmd 启动。在齿轮菜单的「模型与缓存」中配置或下载识别和对齐模型。
 
-内含程序源码、图标、FFmpeg 和 FFprobe，不附模型权重或样本。识别模型需要另行配置；依赖安装及首次使用识别功能可能联网。可选 Qwen 后端未默认安装。本包不是免安装 EXE，也不是给 v1.1.0 替换主程序的补丁。
+本包包含程序源码、图标、FFmpeg 和 FFprobe。默认安装不含可选的 Qwen 后端。如需使用 Qwen，请先完成第 2 步，再在解压目录打开 PowerShell，运行以下命令。
+
+.\.venv\Scripts\python.exe -m pip install -e ".[qwen]"
+
+旧项目使用「补成字幕」后，请重新导出本集。重新识别、重新匹配或更换文稿前，请先另存精修结果。

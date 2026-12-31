@@ -456,7 +456,7 @@ def script_first_match(
                 row["end_ms"],
                 None,
                 f"{label} · 「{row['asr_text'][:42]}」",
-                "本段仅作标注，未向字幕添加文稿以外的字。可到文稿对照试听原声。",
+                "请试听原声。弹幕配音或漏句可用「补成字幕」，重复声和音效可跳过。",
             )
         )
     return ScriptMatchResult(

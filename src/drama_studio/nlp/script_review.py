@@ -10,6 +10,18 @@ import re
 from drama_studio.nlp.document_reader import SourceLine
 
 
+_COMMENT = re.compile(r"^(?:【弹幕】|弹幕)\s*[:：]\s*([^【】\n]+)$")
+
+
+def comment_payload(line: str) -> str:
+    """Only an explicit comment label can supply an optional spoken line."""
+    line = re.sub(r"^[△▲※★•]\s*", "", line.strip())
+    if line.startswith("【弹幕") and line.endswith("】"):
+        line = line[1:-1].strip()
+    match = _COMMENT.fullmatch(line)
+    return match[1].strip() if match and any(c.isalnum() for c in match[1]) else ""
+
+
 @dataclass(slots=True)
 class Passage:
     start: int
@@ -36,19 +48,30 @@ class ExtractedEpisode:
     lines: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     passages: list[Passage] = field(default_factory=list)
+    # Each candidate follows this many selected turns. Plain dialogue exports
+    # stay clean, and a bound copy can preserve the condition until ASR runs.
+    comments: list[tuple[int, str]] = field(default_factory=list)
 
     @property
     def markdown_text(self) -> str:
         return "\n\n".join(self.lines) + ("\n" if self.lines else "")
 
+    @property
+    def matching_text(self) -> str:
+        lines = list(self.lines)
+        for position, text in reversed(self.comments):
+            lines.insert(position, f"【弹幕：{text}】")
+        return "\n\n".join(lines) + ("\n" if lines else "")
+
     def select(self, language: str, excluded_voices=()):
-        self.lines = [
-            r.text
-            for r in self.passages
-            if r.status == "dialogue"
-            and r.language == language
-            and r.voice not in excluded_voices
-        ]
+        self.lines, self.comments = [], []
+        for r in self.passages:
+            if r.language != language or r.voice in excluded_voices:
+                continue
+            if r.status == "dialogue":
+                self.lines.append(r.text)
+            elif r.voice == "danmu" and r.reason == "弹幕候选" and language == "zh":
+                self.comments.append((len(self.lines), r.text))
 
     def statistics(self):
         counts = Counter(r.status for r in self.passages)

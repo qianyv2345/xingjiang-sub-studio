@@ -387,7 +387,9 @@ class StudioControl(QObject):
             )
             if (
                 result.script_match_report.get("text_policy") == "strict"
-                and not verify_text_integrity(result.raw_cues, after)[0]
+                and not verify_text_integrity(
+                    result.raw_cues, after, additions=result.script_match_report.get("caption_additions", ())
+                )[0]
             ):
                 raise ValueError("严格模式需保留原文")
             if after != cues:

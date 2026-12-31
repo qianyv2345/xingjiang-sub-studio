@@ -13,7 +13,7 @@ from pathlib import Path
 import re
 
 from drama_studio.nlp.document_reader import SourceLine, read_source
-from drama_studio.nlp.script_review import ExtractedEpisode, Passage, ScriptExtractionResult, audit_passages
+from drama_studio.nlp.script_review import ExtractedEpisode, Passage, ScriptExtractionResult, audit_passages, comment_payload
 
 
 _CN_DIGITS = {
@@ -570,6 +570,10 @@ def _classify_episode(ep: int, title: str, rows: list[SourceLine], *, plain_scri
                 last_speech = put("dialogue", speaker=who, text=_strip_acting_cues(s), reason="同排角色", voice=_voice(who))
                 continue
 
+        if comment := comment_payload(s):
+            put("other", text=comment, speaker="弹幕", voice="danmu", reason="弹幕候选")
+            pending, last_speech = "", None
+            continue
         for kind, payload in _preprocess_structural_segments(s):
             if kind == "meta" or _looks_like_english_title_card(payload):
                 put("other", payload, reason="动作" if _ACTION.match(payload) else "舞台说明")
@@ -673,7 +677,7 @@ def _partition(path: str, digest: str):
         buckets[inferred], prefix = prefix, []
         titles[inferred] = f"第{inferred}集"
         warnings.append(f"正文无分集标题，{'按文件名' if numbered else '暂按单集'}归入第 {inferred} 集。")
-        nonempty = [_body(r.text) for r in rows if r.text.strip()]
+        nonempty = [_body(r.text) for r in rows if r.text.strip() and not comment_payload(_body(r.text))]
         plain = (Path(path).suffix.lower() in {".txt", ".md", ".markdown"} and bool(numbered)
                  and not any(_SPEAKER_LINE_RE.match(s) or _SCENE.match(s) or _ACTION.match(s)
                              or _STANDALONE_EN.fullmatch(s) and s not in _STOP_LABELS for s in nonempty))
@@ -739,18 +743,27 @@ def extract_script_episodes(path: str | Path, *, language: str = "auto", start_e
 def export_extracted_episodes(
     result: ScriptExtractionResult,
     output_dir: str | Path,
+    *,
+    for_matching: bool = False,
 ) -> dict[int, Path]:
     """Write extracted episodes as UTF-8 LF `第{ep}集.md` files."""
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
     written: dict[int, Path] = {}
     for ep, item in sorted(result.episodes.items()):
-        if not item.lines:
+        if not item.lines and not (for_matching and item.comments):
             continue
         target = out / f"第{ep}集.md"
+        if for_matching and item.comments:
+            # Pairing must not replace a plain transcript or an earlier reviewed
+            # version. The source and the exact selected lines define the copy.
+            key = hashlib.sha256((result.fingerprint + item.matching_text).encode("utf8")).hexdigest()[:20]
+            target = out / key / target.name
         if target.resolve() == Path(result.source_path).resolve():
             raise ValueError("导出位置与原始剧本相同，请选择其他目录。")
-        atomic_bytes(target, item.markdown_text.encode("utf-8"))
+        content = (item.matching_text if for_matching else item.markdown_text).encode("utf-8")
+        if not target.is_file() or target.read_bytes() != content:
+            atomic_bytes(target, content)
         written[ep] = target
     return written
 
@@ -780,5 +793,6 @@ def prepare_project_scripts(masters, episodes, language, excluded_voices, review
         # existing queued episodes retain the exact document they were assigned.
         key = hashlib.sha256((result.fingerprint + item.markdown_text).encode("utf8")).hexdigest()[:20]
         single = replace(result, episodes={ep: item})
-        files.extend(str(path) for path in export_extracted_episodes(single, output_dir / key).values())
+        folder = output_dir if item.comments else output_dir / key
+        files.extend(str(path) for path in export_extracted_episodes(single, folder, for_matching=True).values())
     return files, notices

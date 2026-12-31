@@ -15,6 +15,7 @@ from drama_studio.nlp.punctuation import (
     is_protected_punct,
     normalize_ellipsis_and_dashes,
 )
+from drama_studio.nlp.script_review import comment_payload
 
 _MARKDOWN_HEADING_RE = re.compile(r"^\s*#{1,6}\s+")
 _SCENE_HEADER_RE = re.compile(
@@ -68,6 +69,7 @@ class ScriptDocument:
     characters: list[str] = field(default_factory=list)
     turns: list[ScriptTurn] = field(default_factory=list)
     language: str = "zh"
+    comments: list[tuple[int, str]] = field(default_factory=list)
 
 
 @dataclass
@@ -172,9 +174,10 @@ def parse_dialogue_script(path: str | Path, *, episode: int | None = None, langu
                 spoken, punctuation = _extract_spoken_and_punct(r.text)
                 turns.append(ScriptTurn(len(turns), r.text, spoken, r.speaker, punctuation, r.language))
         return ScriptDocument(str(path), list(dict.fromkeys(t.speaker for t in turns if t.speaker)),
-                              turns, result.output_language)
+                              turns, result.output_language, item.comments)
     characters: list[str] = []
     turns: list[ScriptTurn] = []
+    comments: list[tuple[int, str]] = []
 
     def _add_char_name(name: str) -> None:
         clean = re.sub(r"\s*\([^)]*\)$", "", name).strip()
@@ -192,6 +195,10 @@ def parse_dialogue_script(path: str | Path, *, episode: int | None = None, langu
         idx += 1
 
         if not line:
+            pending_speaker = ""
+            continue
+        if comment := comment_payload(line):
+            comments.append((len(turns), comment))
             pending_speaker = ""
             continue
         if _is_non_dialogue_line(line):
@@ -272,6 +279,7 @@ def parse_dialogue_script(path: str | Path, *, episode: int | None = None, langu
         characters=characters,
         turns=turns,
         language=doc_lang,
+        comments=comments,
     )
 
 
